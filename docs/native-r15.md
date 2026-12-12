@@ -112,3 +112,26 @@ from staged/removed rows when the caller omits one (explicit caller delta
 still wins; periodic integrity self-check remains the safety net). This
 also converts those writes to incremental projection publishes instead of
 full projection replaces.
+
+### R16-P28 — peek structure reads and walk clones in shipped bot code (2026-12-12)
+
+Allocation/GC pass prompted by the P26 profile (GC/native 41.5% of samples;
+note local system stress varies run to run, so stall counts are not
+comparable across boots without matched conditions):
+
+- Five audited read-only sites stopped deep-cloning every structure in the
+  universe per call (`listStructures`) and now use the existing live-row
+  `peekStructures`/`peekStructuresForSystem` (fallback preserved):
+  NullsecConflict conflict scan, SpaceRuntime jump-bridge network build,
+  Territory contested/operational checks, Wildfire target list, and
+  StructureRuntime deployment lookup. Each site was verified immediate
+  scalar-only use with no mutation/retention of rows. MoonMining's cached
+  refinery list was deliberately left cloned (rows retained in a cache).
+- Guarded `JSON.parse(JSON.stringify(...))` sites in IndustryCycle (6),
+  Colony/PI plan handling (3) and CorpEconomy state reads (1) now use the
+  common walk clone (identical JSON semantics).
+- Live-only core: `frozenIntern.sameJsonText` gains an object-identity
+  short-circuit (primitives keep Object.is semantics; differential-tested).
+
+Two VM test harnesses gained faithful `common/clone` stubs (stock core is
+not part of the overlay). Suite 767/0/35; packages rebuilt.

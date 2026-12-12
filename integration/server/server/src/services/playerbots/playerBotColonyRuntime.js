@@ -8,6 +8,7 @@
 // the Jita seed market only as a fallback.
 
 const worldData = require("../../space/worldData");
+const { cloneValue } = require("../../common/clone"); // R16-P28: walk clone, identical JSON semantics to the round trips it replaces below
 
 // Keep the original Barren recipe as a fallback for colonies already in flight.
 const PLAN = Object.freeze({
@@ -735,7 +736,7 @@ function planForOperation(operation) {
   const savedPlan = operation && operation.piPlan;
   if (savedPlan && [2, PI_PLAN_VERSION].includes(Number(savedPlan.planVersion)) &&
       Number(savedPlan.planetTypeID) === planetTypeID) {
-    return JSON.parse(JSON.stringify(savedPlan));
+    return cloneValue(savedPlan);
   }
   const dynamicPlan = getNetworkPlan({ typeID: planetTypeID }, null, {
     commandCenterUpgradeLevel: Number(operation && operation.commandCenterUpgradeLevel) || 0,
@@ -771,7 +772,7 @@ function saveColonyTarget(operation, bot, solarSystemID, kit, selectedPlanet = n
     planetID: Number(planet.itemID),
     solarSystemID: Number(planet.solarSystemID),
     commandCenterUpgradeLevel,
-    piPlan: JSON.parse(JSON.stringify(plan)),
+    piPlan: cloneValue(plan),
     ...plan,
   });
   kit.save(operation);
@@ -1398,7 +1399,7 @@ async function advanceColony(operation, bot, kit) {
         });
       if (!fallbackPlan || Number(fallbackPlan.piTier) >= previousTier) return false;
       plan = fallbackPlan;
-      Object.assign(operation, plan, { piPlan: JSON.parse(JSON.stringify(plan)) });
+      Object.assign(operation, plan, { piPlan: cloneValue(plan) });
       candidate = buildCandidate(plan);
       kit.save(operation);
       if (typeof kit.record === "function") {

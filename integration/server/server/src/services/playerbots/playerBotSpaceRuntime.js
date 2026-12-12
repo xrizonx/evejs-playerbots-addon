@@ -1621,7 +1621,12 @@ function allianceBridgeEdges(allianceID) {
   let edges = null;
   try {
     const links = require("../structure/structureJumpBridgeLinks");
-    const structures = require("../structure/structureState").listStructures({ includeDestroyed: false, refresh: false }) || [];
+    // R16-P28: only scalar fields are read below; peek live rows instead of
+    // deep-cloning every structure (destroyed excluded, as before).
+    const structureState = require("../structure/structureState");
+    const structures = (typeof structureState.peekStructures === "function"
+      ? structureState.peekStructures({ includeDestroyed: false })
+      : structureState.listStructures({ includeDestroyed: false, refresh: false })) || [];
     for (const source of structures) {
       if (!links.isAnsiblexStructure(source)) continue;
       const owner = normalizePositiveID(source.allianceID) || allianceOfCorporation(source.ownerCorpID || source.ownerID);

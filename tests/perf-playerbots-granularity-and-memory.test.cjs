@@ -299,6 +299,8 @@ test("playerBotIndustryCycleRuntime.peekCycle returns full uncloned cycle fields
 
   const cycles = compileBotModule("playerBotIndustryCycleRuntime.js", {
     "../../gameStore/tableRepository": { createTableRepository: () => repo },
+    // R16-P28: faithful walk-clone stub (stock common/clone is not in the overlay).
+    "../../common/clone": { cloneValue: (value) => (value === undefined || value === null ? value : JSON.parse(JSON.stringify(value))) },
     "../character/characterState": {
       peekCharacterRecord: () => {
         peekCharCalls += 1;
