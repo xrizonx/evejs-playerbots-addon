@@ -330,6 +330,18 @@ function listItemsAtLocation(itemStore, charID, locationID, flagID = null, typeI
   return itemStore.listCharacterItems(charID, options);
 }
 
+// Filter against the existing location index before cloning item records.
+// The predicate must be read-only; fallback providers retain their old path.
+function listFitItemsMatching(itemStore, charID, locationID, predicate) {
+  const loc = Number(locationID) || 0;
+  if (!loc) return [];
+  if (typeof itemStore.listContainerItems === "function" && typeof itemStore.getItemMutationVersion === "function") {
+    return itemStore.listContainerItems(charID, loc, null, null, { where: predicate })
+      .filter(item => item && Number(item.ownerID) === Number(charID));
+  }
+  return listItemsAtLocation(itemStore, charID, loc).filter(predicate);
+}
+
 function writeOperationRecord(operation, options = {}) {
   const key = String(operation.characterID);
   const record = JSON.parse(JSON.stringify(operation));
@@ -631,7 +643,10 @@ function readDashboardOperationRecords() {
       byID.set(row.operationID, row);
     }
   }
-  for (const cycle of require("./playerBotIndustryCycleRuntime").listCycles()) {
+  // The history projection only reads scalar fields and history length.
+  // Avoid cloning every industry cycle and its nested ledger/history.
+  const industry = require("./playerBotIndustryCycleRuntime");
+  for (const cycle of industry.listCycleRecords()) {
     if (!cycle || !cycle.cycleID) continue;
     byID.set(String(cycle.cycleID), dashboardIndustryCycleRecord(cycle));
   }
@@ -817,22 +832,42 @@ function getDashboardOperationHistoryPage(query = {}) {
   const dir = String(query.dir || "") === "asc" ? "asc" : "desc";
   const index = getDashboardOperationPageIndex();
   let rows = [];
-  for (const row of index.rows) {
-    if (statusFilter && row._statusKey !== statusFilter) continue;
-    if (kindFilter && row._kindKey !== kindFilter) continue;
-    if (search && !row._searchText.includes(search)) continue;
-    rows.push(row);
+  let total = 0;
+  if (sort === "updated" && !statusFilter && !kindFilter && !search && dir !== "asc") {
+    // The index is already newest-first. Do not allocate a copy of every row.
+    total = index.rows.length;
+    rows = index.rows.slice(offset, offset + limit);
+  } else if (sort === "updated") {
+    // Scan in the requested order, count all matches, retain only the page.
+    const ascending = dir === "asc";
+    for (let i = 0; i < index.rows.length; i++) {
+      const row = index.rows[ascending ? index.rows.length - 1 - i : i];
+      if (statusFilter && row._statusKey !== statusFilter) continue;
+      if (kindFilter && row._kindKey !== kindFilter) continue;
+      if (search && !row._searchText.includes(search)) continue;
+      if (total >= offset && rows.length < limit) rows.push(row);
+      total++;
+    }
+  } else {
+    // Other column sorts retain the original full filtered sort semantics.
+    for (const row of index.rows) {
+      if (statusFilter && row._statusKey !== statusFilter) continue;
+      if (kindFilter && row._kindKey !== kindFilter) continue;
+      if (search && !row._searchText.includes(search)) continue;
+      rows.push(row);
+    }
+    total = rows.length;
+    rows = sortHistoryRows(rows, sort, dir).slice(offset, offset + limit);
   }
-  rows = sortHistoryRows(rows, sort, dir);
   return {
-    total: rows.length,
+    total,
     offset,
     limit,
     sort,
     dir,
     counts: { ...index.counts },
     kindCounts: { ...index.kindCounts },
-    rows: rows.slice(offset, offset + limit).map(({ _createdAtValid, _createdAtMs, _statusKey, _kindKey, _searchText, ...row }) => row),
+    rows: rows.map(({ _createdAtValid, _createdAtMs, _statusKey, _kindKey, _searchText, ...row }) => row),
   };
 }
 
@@ -2216,7 +2251,11 @@ async function advanceMining(operation, bot) {
         const route = await maybeBeginRegionalSaleRoute(operation, bot, operation.homeStationID, "market-sell");
         if (route) return route;
       }
-      await sellMiningOutput(operation, bot);
+      const sale = await sellMiningOutput(operation, bot);
+      if (sale.pending) {
+        if (sale.changed) await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+        return { delayMs: 5_000 };
+      }
     }
     operation.stage = "next";
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
@@ -2271,7 +2310,11 @@ async function advanceMining(operation, bot) {
   if (operation.stage === "market-sell") {
     const route = await maybeBeginRegionalSaleRoute(operation, bot, operation.marketStationID, "market-sell");
     if (route) return route;
-    await sellMiningOutput(operation, bot, operation.marketStationID);
+    const sale = await sellMiningOutput(operation, bot, operation.marketStationID);
+    if (sale.pending) {
+      if (sale.changed) await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+      return { delayMs: 5_000 };
+    }
     operation.stage = "corp-share";
     operation.finalMessage = `Mining completed: ${operation.trips} trip(s); sold ${Number(operation.unitsSold || 0)} units for ${Number(operation.proceeds || 0).toFixed(2)} ISK; listed ${Number(operation.unitsListed || 0)} units.`;
     await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
@@ -2338,6 +2381,10 @@ async function refineOreInHangar(operation, bot) {
 async function sellMiningOutput(operation, bot, stationID = operation.homeStationID, options = {}) {
   // options.typeIDs: sell exactly these types (exploration loot) instead of
   // everything sellable in the hangar.
+  const priorHistory = operation.history;
+  const priorSold = Number(operation.unitsSold) || 0;
+  const priorProceeds = Number(operation.proceeds) || 0;
+  const priorWait = Number(operation.listingPlanningWaitAtMs) || 0;
   const onlyTypes = Array.isArray(options.typeIDs) && options.typeIDs.length ? new Set(options.typeIDs.map(Number)) : null;
   // Industry bots waiting on these materials here get them first, by contract.
   if (!onlyTypes) try {
@@ -2371,6 +2418,7 @@ async function sellMiningOutput(operation, bot, stationID = operation.homeStatio
   });
   const kept = [];
   const saleReasons = [];
+  let pricingPending = false;
   for (const stack of stacks) {
     let quote;
     try {
@@ -2417,21 +2465,24 @@ async function sellMiningOutput(operation, bot, stationID = operation.homeStatio
       worldData.getSolarSystemByID(Number(marketLocation.solarSystemID))) || {};
     const regionID = Number(marketLocation.regionID || marketSystem.regionID) || 0;
     const itemType = registry.resolveItemByTypeID(Number(stack.typeID)) || {};
-    const pricing = typeof economy.getListingReferencePrice === "function"
-      ? economy.getListingReferencePrice({
-      stationID,
-      regionID,
-      asks: typeof economy.listSellOffers === "function" ? economy.listSellOffers(stack.typeID) : [],
-      bids: typeof economy.listPlayerBuyPriceQuotes === "function"
-        ? economy.listPlayerBuyPriceQuotes(100, stack.typeID, regionID) : [],
+    const listingOptions = {
+      typeID: stack.typeID, stationID, regionID,
       botOwnerIDs: typeof economy.getBotOwnerIDs === "function" ? economy.getBotOwnerIDs() : new Set(),
       stationIsJita: economy.isJitaStation,
       fallbackBid: bid && bid.price,
       basePrice: itemType.basePrice,
-      })
-      : (Number(itemType.basePrice) > 0
-        ? { price: Number(itemType.basePrice), side: "base", stationID: Number(stationID) }
-        : null);
+    };
+    const plan = economy.getListingPlanningPrice(listingOptions);
+    if (!plan.ready) {
+      // Keep the unsold stock and retry this stage; never treat a cold or
+      // failed snapshot as an empty market or set the unsellable cooldown.
+      if (priorWait && Date.now() - priorWait >= 300_000) {
+        const reason = `${stack.typeID}: market planning unavailable after five minutes; stock retained for a later sale.`;
+        kept.push(reason); saleReasons.push(reason);
+      } else { pricingPending = true; }
+      continue;
+    }
+    const pricing = plan.pricing;
     const reference = pricing
       ? pricing.side === "ask"
         ? pricing.price * LIST_UNDERCUT
@@ -2472,8 +2523,12 @@ async function sellMiningOutput(operation, bot, stationID = operation.homeStatio
       saleReasons.push(reason);
     }
   }
-  operation.saleReason = saleReasons.join(" ").slice(0, 800);
-  record(operation, `Market ${stationID}: sold ${Number(operation.unitsSold || 0)} units for ${Number(operation.proceeds || 0).toFixed(2)} ISK; listed ${Number(operation.unitsListed || 0)} units${kept.length ? `; retained ${kept.slice(0, 3).join("; ")}` : ""}.`);
+  if (saleReasons.length || !pricingPending) operation.saleReason = saleReasons.join(" ").slice(0, 800);
+  if (saleReasons.length || !pricingPending) record(operation, `Market ${stationID}: sold ${Number(operation.unitsSold || 0)} units for ${Number(operation.proceeds || 0).toFixed(2)} ISK; listed ${Number(operation.unitsListed || 0)} units${kept.length ? `; retained ${kept.slice(0, 3).join("; ")}` : ""}.`);
+  if (pricingPending) operation.listingPlanningWaitAtMs = priorWait || Date.now();
+  else delete operation.listingPlanningWaitAtMs;
+  return { pending: pricingPending, changed: operation.history !== priorHistory ||
+    (Number(operation.unitsSold) || 0) !== priorSold || (Number(operation.proceeds) || 0) !== priorProceeds || !priorWait };
 }
 
 // ---------------------------------------------------------------- ship upgrades
@@ -4173,7 +4228,7 @@ function hasSkills(bot, requiredSkills = []) {
 
 const UPGRADE_PACKAGE_BUDGET_MARGIN = 1.2;
 
-function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0) {
+function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0, planningOnly = false) {
   if (_bot && typeof skillCompatibleUpgradeRung === "function") rung = skillCompatibleUpgradeRung(_bot, rung);
   const isReplenish = Boolean(rung && rung.replenishOnly === true);
   const baseMin = isReplenish ? 0 : Math.max(0, Number(rung && rung.minBalance) || 0);
@@ -4212,6 +4267,11 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0) {
   try { economy = require("./playerBotEconomyRuntime"); } catch (_) { economy = null; }
   try { trade = require("./playerBotTradeRuntime"); } catch (_) { trade = null; }
   try { registry = require("../inventory/itemTypeRegistry"); } catch (_) { registry = null; }
+  let planningPrices = null;
+  if (planningOnly && economy && typeof economy.getPlanningReferencePrices === "function") {
+    try { planningPrices = economy.getPlanningReferencePrices(needs.map(need => need.typeID)); } catch (_) { planningPrices = null; }
+    if (!planningPrices) return Infinity; // never confuse pending with affordable
+  }
   let totalFairCost = 0;
   for (const { typeID, quantity } of needs) {
     const numericTypeID = Number(typeID) || 0;
@@ -4219,17 +4279,21 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0) {
     const qty = isReplenish ? Math.max(0, rawQty - (Number(ownedForReplenish.get(numericTypeID)) || 0)) : rawQty;
     if (numericTypeID <= 0 || qty <= 0) continue;
     let unitFairPrice = 0;
-    let offers = [];
-    if (economy && typeof economy.listSellOffers === "function") {
-      try { offers = economy.listSellOffers(numericTypeID) || []; } catch (_) { offers = []; }
+    if (planningPrices) {
+      unitFairPrice = Number(planningPrices.get(numericTypeID)) || 0;
+    } else if (economy && typeof economy.getSeedReferencePrice === "function") {
+      try { unitFairPrice = Number(economy.getSeedReferencePrice(numericTypeID)) || 0; } catch (_) { unitFairPrice = 0; }
+    } else if (economy && typeof economy.listSellOffers === "function") {
+      // Compatibility with alternate economy providers; production uses the scalar query.
+      let best = Infinity;
+      try {
+        for (const offer of economy.listSellOffers(numericTypeID) || []) {
+          if (Number(offer && offer.ownerID) === 0 && Number(offer.price) > 0 && Number(offer.quantity) > 0) best = Math.min(best, Number(offer.price));
+        }
+      } catch (_) { best = Infinity; }
+      if (Number.isFinite(best)) unitFairPrice = best;
     }
-    const seedOffers = offers
-      .filter((offer) => Number(offer && offer.ownerID) === 0 && Number(offer.price) > 0 && Number(offer.quantity) > 0)
-      .sort((left, right) => Number(left.price) - Number(right.price));
-    if (seedOffers.length > 0) {
-      unitFairPrice = Number(seedOffers[0].price) || 0;
-    }
-    if (!(unitFairPrice > 0) && economy && typeof economy.getJitaReferencePrice === "function") {
+    if (!planningPrices && !(unitFairPrice > 0) && economy && typeof economy.getJitaReferencePrice === "function") {
       try { unitFairPrice = Number(economy.getJitaReferencePrice(numericTypeID)) || 0; } catch (_) { unitFairPrice = 0; }
     }
     if (!(unitFairPrice > 0) && registry && typeof registry.resolveItemByTypeID === "function") {
@@ -4245,6 +4309,11 @@ function getRequiredUpgradeBalance(rung, _bot = null, _preferredStationID = 0) {
     }
   }
   return Math.max(baseMin, Math.ceil(totalFairCost));
+}
+
+// Advisory only: never use a pending estimate as a transaction spend cap.
+function getPlanningUpgradeBalance(rung, bot = null) {
+  return getRequiredUpgradeBalance(rung, bot, 0, true);
 }
 
 function selectBootstrapRung(role, currentIndex, balance, ladder = SHIP_LADDER[role] || [], bot = null) {
@@ -4355,7 +4424,14 @@ function doctrineStocked(rung) {
   if (cached && Date.now() - cached.at < 30 * 60_000) return cached.ok;
   let ok = true;
   try {
-    const candidates = require("./playerBotEconomyRuntime").findSellStationsForPackage([{ typeID: hull, quantity: 1 }]);
+    const economy = require("./playerBotEconomyRuntime");
+    const needs = [{ typeID: hull, quantity: 1 }];
+    const candidates = typeof economy.getUpgradePlanningCandidates === "function"
+      ? economy.getUpgradePlanningCandidates(needs)
+      : economy.findSellStationsForPackage(needs);
+    // Pending is not out of stock: skip this candidate this pass, but do not
+    // cache the negative verdict. The next director pass can reconsider it.
+    if (candidates === null) return false;
     ok = candidates.some((candidate) => {
       const station = worldData.getStationByID(Number(candidate.stationID));
       const system = station && worldData.getSolarSystemByID(Number(station.solarSystemID));
@@ -4797,7 +4873,7 @@ function findCapsuleRecoveryStation(bot, rung) {
   return best ? best.stationID : 0;
 }
 
-function findUpgradeMarketStation(bot, rungOrOperation) {
+function findUpgradeMarketStation(bot, rungOrOperation, precomputedCandidates = null) {
   const corpHangarStationID = Number(rungOrOperation && rungOrOperation.corpHangarStationID) || 0;
   if (corpHangarStationID && corpHangarStationID === Number(rungOrOperation.marketStationID)) return corpHangarStationID;
   const resolvedRung = typeof skillCompatibleUpgradeRung === "function" ? skillCompatibleUpgradeRung(bot, rungOrOperation) : rungOrOperation;
@@ -4823,16 +4899,17 @@ function findUpgradeMarketStation(bot, rungOrOperation) {
       if (localCov.missingNeeds.length) needs = localCov.missingNeeds;
     }
   }
+  if (precomputedCandidates && JSON.stringify(needs) !== JSON.stringify(getUpgradePackageNeeds(rungOrOperation))) precomputedCandidates = null;
   if (!needs.length) return fallbackHub();
   const shipForDock = activeShipTypeID || targetHullTypeID;
   // The corporation's own market at home first, when it has the whole fit.
   try {
-    const home = require("./playerBotCorpMarketRuntime").stocks(bot, needs);
+    const home = require("./playerBotCorpMarketRuntime").stocks(bot, needs, precomputedCandidates);
     if (home && canShipDockAtStationID(home, shipForDock, bot) &&
         (!capitalRestricted || stationSecurityOf(home) < 0.45)) return home;
   } catch (_) { /* the hubs */ }
   const economy = require("./playerBotEconomyRuntime");
-  const candidates = economy.findSellStationsForPackage(needs);
+  const candidates = precomputedCandidates || economy.findSellStationsForPackage(needs);
   if (!candidates.length) return fallbackHub();
   // Partial regional supply must not hide a complete Jita package. Route
   // safety is checked before preferring a complete regional station or hub.
@@ -5023,7 +5100,7 @@ function skillBlockedRung(bot, role) {
   if (!rungs.length) return null;
   const itemStore = require("../inventory/itemStore");
   const fitting = require("../fitting/liveFittingState");
-  const fitted = listItemsAtLocation(itemStore, bot.characterID, shipID).filter((item) => fitting.isFittedModuleItem(item));
+  const fitted = listFitItemsMatching(itemStore, bot.characterID, shipID, item => fitting.isFittedModuleItem(item));
   const anyState = { isEffectivelyOnlineModule: () => true };
   const matching = rungs.filter((rung) => shipMatchesRungModules(fitted, anyState, rung));
   if (!matching.length || matching.some((rung) => canUseRung(bot, rung))) return null;
@@ -5053,8 +5130,7 @@ function hasRoleShipFit(bot, role, options = {}) {
   const itemStore = require("../inventory/itemStore");
   const fitting = require("../fitting/liveFittingState");
   const shipID = Number(character.shipID) || 0;
-  const fitted = listItemsAtLocation(itemStore, bot.characterID, shipID)
-    .filter((item) => fitting.isFittedModuleItem(item));
+  const fitted = listFitItemsMatching(itemStore, bot.characterID, shipID, item => fitting.isFittedModuleItem(item));
   const rung = effectiveRungs.find((entry) => shipMatchesRungModules(fitted, fitting, entry));
   if (!rung) return false;
   const bay = listItemsAtLocation(
@@ -5097,7 +5173,10 @@ function hasRoleShipFit(bot, role, options = {}) {
   for (const item of cargo) cargoCounts.set(Number(item.typeID), (cargoCounts.get(Number(item.typeID)) || 0) + getInventory().unitsOf(item));
   const totalChargeCounts = new Map(cargoCounts);
   try {
-    const shipItems = listItemsAtLocation(itemStore, bot.characterID, shipID);
+    const shipItems = listFitItemsMatching(itemStore, bot.characterID, shipID, item => {
+      const flag = Number(item && item.flagID) || 0;
+      return flag >= 27 && flag <= 34 && Number(item.categoryID) === 8;
+    });
     for (const item of shipItems) {
       const f = Number(item && item.flagID) || 0;
       if (f >= 27 && f <= 34 && Number(item.categoryID) === 8) {
@@ -5202,7 +5281,7 @@ function forgetFitReadiness(characterID) {
   fitReadinessCache().forget(characterID);
 }
 
-function getRoleShipFitProfile(bot, role) {
+function selectRoleShipFitRung(bot, role) {
   const character = getCharacterRecord(bot && bot.characterID) || {};
   const candidateRungs = typeof matchingRoleRungs === "function"
     ? matchingRoleRungs(bot, role, character.shipTypeID)
@@ -5212,9 +5291,22 @@ function getRoleShipFitProfile(bot, role) {
   const fitting = require("../fitting/liveFittingState");
   const shipID = Number(character.shipID) || 0;
   const fitted = shipID
-    ? listItemsAtLocation(itemStore, bot.characterID, shipID).filter((item) => fitting.isFittedModuleItem(item))
+    ? listFitItemsMatching(itemStore, bot.characterID, shipID, item => fitting.isFittedModuleItem(item))
     : [];
   const rung = candidateRungs.find((entry) => shipMatchesRungModules(fitted, fitting, entry)) || candidateRungs[0];
+  return { character, itemStore, shipID, rung };
+}
+
+// Tier-only consumers still select the exact same rung, without a Dogma graph.
+// This does not validate a fit: callers must retain hasRoleShipFit checks.
+function getRoleShipFitTier(bot, role) {
+  return Number(selectRoleShipFitRung(bot, role)?.rung.maxSiteDifficulty) || 0;
+}
+
+function getRoleShipFitProfile(bot, role) {
+  const selection = selectRoleShipFitRung(bot, role);
+  if (!selection) return null;
+  const { character, itemStore, shipID, rung } = selection;
   const shipItem = itemStore.findItemById(shipID) || {};
   const entity = {
     itemID: shipID,
@@ -6725,7 +6817,11 @@ async function advanceSell(operation, bot) {
   if (getInventory().listCargo(bot).length) getInventory().unloadCargo(bot);
   const route = await maybeBeginRegionalSaleRoute(operation, bot, operation.marketStationID, "market-sell");
   if (route) return route;
-  await sellMiningOutput(operation, bot, operation.marketStationID);
+  const sale = await sellMiningOutput(operation, bot, operation.marketStationID);
+  if (sale.pending) {
+    if (sale.changed) await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(operation);
+    return { delayMs: 5_000 };
+  }
   if (operation.kind === "pi-collect" && operation.collectAgain && operation.containerID) {
     operation.collectAgain = false;
     operation.stage = "return-to-source";
@@ -8218,8 +8314,9 @@ const HANDLERS = {
     // The haul (datacores, decryptors, relic salvage) is not in the mining
     // sale's categories, so the sale is told which types to take.
     sellLoot: async (current, actor, stationID, typeIDs) => {
-      await sellMiningOutput(current, actor, stationID, { typeIDs });
-      return { proceeds: Number(current.proceeds) || 0, unitsSold: Number(current.unitsSold) || 0 };
+      const sale = await sellMiningOutput(current, actor, stationID, { typeIDs });
+      if (sale.pending && sale.changed) await (typeof saveOperationDurable === "function" ? saveOperationDurable : saveOperation)(current);
+      return { pending: sale.pending, proceeds: Number(current.proceeds) || 0, unitsSold: Number(current.unitsSold) || 0 };
     },
   }),
   "trade-run": (operation, bot) => require("./playerBotTradeRunRuntime").advance(operation, bot, {
@@ -10901,6 +10998,7 @@ module.exports = {
   getOperationStatus,
   hasActiveOperation,
   getRequiredUpgradeBalance,
+  getPlanningUpgradeBalance,
   saveOperationAsyncFlush,
   saveOperationDurable,
   drainInterruptionsDurable,
@@ -10944,6 +11042,7 @@ module.exports = {
   hasRoleShipFit,
   skillBlockedRung,
   getRoleShipFitProfile,
+  getRoleShipFitTier,
   requiredSkillsForType,
   simulateLocalHop,
   getCombatShipSkillRequirements,
