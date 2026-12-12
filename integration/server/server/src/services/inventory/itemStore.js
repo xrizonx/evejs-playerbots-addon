@@ -3081,13 +3081,21 @@ function getLocalItemIDHighWaterMark(charId, items, characterRecord = null) {
   }
 
   for (const rawItem of Object.values(items)) {
-    const item = normalizeInventoryItem(rawItem);
-    if (!item) {
+    // Light scan: normalizeInventoryItem returns null exactly when the raw
+    // record is not an object or its coerced itemID/typeID are not positive,
+    // and otherwise carries that same itemID — so the high-water mark needs
+    // only the two coercions, not a full buildInventoryItem per row (31k
+    // items on a cold index). R16-P24.
+    if (!rawItem || typeof rawItem !== "object") {
       continue;
     }
-
-    if (item.itemID > maxItemID) {
-      maxItemID = item.itemID;
+    const itemID = toNumber(rawItem.itemID ?? rawItem.shipID, 0);
+    const typeID = toNumber(rawItem.typeID ?? rawItem.shipTypeID, 0);
+    if (itemID <= 0 || typeID <= 0) {
+      continue;
+    }
+    if (itemID > maxItemID) {
+      maxItemID = itemID;
     }
   }
 

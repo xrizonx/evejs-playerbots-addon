@@ -1306,12 +1306,15 @@ function nextPlayerOrder(state, bot) {
 // A courier only pays when Jita sells for less than the order offers.
 async function courierPays(bot, order) {
   const economy = require("./playerBotEconomyRuntime");
-  return economy.listSellOffers(Number(order.type_id))
-    .filter((offer) => economy.isJitaStation(Number(offer.stationID)) &&
-      Number(offer.quantity) > 0 && Number(offer.price) > 0)
-    .sort((left, right) => Number(left.price) - Number(right.price) ||
-      Number(left.stationID) - Number(right.stationID))
-    .some((offer) => Number(offer.price) <= Number(order.price));
+  const maxPrice = Number(order.price);
+  for (const offer of economy.listSellOffers(Number(order.type_id)) || []) {
+    if (economy.isJitaStation(Number(offer.stationID)) &&
+      Number(offer.quantity) > 0 && Number(offer.price) > 0 &&
+      Number(offer.price) <= maxPrice) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Industry bots build what they can make from minerals; everyone else, or

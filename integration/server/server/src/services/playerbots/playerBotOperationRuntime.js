@@ -3253,7 +3253,7 @@ function isMetaOrHigherRefitModule(typeID, registry, fitting) {
 // when MODULE_SUBSTITUTIONS / techOneVariant do not yield a stocked candidate.
 function resolveSeededT1Module(bot, missingID, economy) {
   const id = normalizePositiveInteger(missingID);
-  if (!id || !economy || typeof economy.listSellOffers !== "function") return 0;
+  if (!id || !economy || (typeof economy.listSellOffers !== "function" && typeof economy.hasSellOffer !== "function")) return 0;
   let registry = null;
   let fitting = null;
   let catalog = null;
@@ -3331,9 +3331,13 @@ function resolveSeededT1Module(bot, missingID, economy) {
         !hasSkills(bot, requiredSkillsForType(cand))) {
       continue;
     }
-    let offers = [];
-    try { offers = economy.listSellOffers(cand) || []; } catch (_) { offers = []; }
-    if (Array.isArray(offers) && offers.some((offer) => Number(offer && offer.quantity) > 0)) {
+    let stocked = false;
+    try {
+      stocked = typeof economy.hasSellOffer === "function"
+        ? economy.hasSellOffer(cand)
+        : (economy.listSellOffers(cand) || []).some((offer) => Number(offer && offer.quantity) > 0);
+    } catch (_) { stocked = false; }
+    if (stocked) {
       return cand;
     }
   }
@@ -3794,6 +3798,7 @@ function substitutePurchasableUpgradeAmmo(bot, operation, unavailableTypeID) {
   let bestRank = Infinity;
   for (const candidateID of siblings) {
     if (!hasSkills(bot, requiredSkillsForType(candidateID))) continue;
+    if (typeof economy.hasSellOffer === "function" && !economy.hasSellOffer(candidateID)) continue;
     const offers = (economy.listSellOffers(candidateID) || []).filter((offer) => Number(offer && offer.quantity) > 0);
     if (!offers.length) continue;
     let rank = 3;
@@ -3873,7 +3878,10 @@ function substitutePurchasableUpgradeModule(bot, operation, unavailableTypeID) {
       }
     }
     let replacement = candidates.find((id) =>
-      hasSkills(bot, requiredSkillsForType(id)) && economy.listSellOffers(id).some((offer) => Number(offer.quantity) > 0));
+      hasSkills(bot, requiredSkillsForType(id)) &&
+      (typeof economy.hasSellOffer === "function"
+        ? economy.hasSellOffer(id)
+        : economy.listSellOffers(id).some((offer) => Number(offer.quantity) > 0)));
     if (!replacement) {
       const t1Fallback = Number(resolveSeededT1Module(bot, missingID, economy)) || 0;
       if (t1Fallback > 0 && t1Fallback !== missingID) replacement = t1Fallback;
