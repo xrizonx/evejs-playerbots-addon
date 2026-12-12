@@ -91,3 +91,24 @@ Offline chain work from the P23 profile, top-down. Shipped files are in the PR c
 Deferred with reasons: `cloneFreeze` full-projection rebuilds (in-place mutation audit needed), PI step chunking (cadence semantics; weak P23 evidence — 3/25 proximity), itemStore incremental index maintenance (deliberate simplicity in original design; receipt-delta fix removes the verified no-op rebuild triggers instead).
 
 Validation: `node --check` on all touched files; differentials above; packages rebuilt (addon 309 server files; Native 349 payload files); full suite 802 tests — **767 passed / 0 failed / 35 skipped** at the P25/P26 commit (after adding the two `common/clone` test-harness stubs). Live backups: `_local/playerbots-fresh-r16-backups/20261212-155500-*` (nativeNpcStore), `20261212-160500-453cbcd0` (OperationRuntime), `20261212-163000-07b77ed0` (corp), `20261212-164500-5218d0c3` (itemStore), `20261212-170000-ef025f82` (fitting), `20261212-171500-a407b614` (graph). No live-server gain claimed; matched window still the next measurement.
+
+### R16-P26 boot result + P27 derived index delta (2026-12-12)
+
+Matched 30-min window after P24+P25/P26 code (Game PID 24876, boot
+13:48:48Z, steady [13:53:48Z, 14:23:48Z), same settings/procedure as P23):
+average loop delay 30.72 ms (P23: 30.5 — target <50 ms still met), but
+delays >250 ms rose to 47 (P23: 25) and worst stall 2329.9 ms (P23:
+1248.9 ms). No delay claim is made for P24–P26: targeted paths measurably
+dropped in profile share (supply queries 5.0%→1.3%, dungeon payload clones
+71.8→35.4 clipped s, NPC full scans and ID high-water builds gone from top
+frames), while the unattributed between-tick remainder (largely GC-class
+pauses; ticks on worst stalls were 0.2–5.7 ms) grew with workload phase.
+
+Diagnosis of the new top business frames found one remaining no-delta
+commit: idempotent-receipt prune (ledger-only) dirtied the item index —
+17 warned full rebuilds in-window totalling 2464 ms (P23: 6, 644 ms).
+P27 (this commit): transaction `commit()` derives the exact index delta
+from staged/removed rows when the caller omits one (explicit caller delta
+still wins; periodic integrity self-check remains the safety net). This
+also converts those writes to incremental projection publishes instead of
+full projection replaces.

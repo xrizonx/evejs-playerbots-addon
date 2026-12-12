@@ -1198,6 +1198,24 @@ function createItemRowMutationPlan() {
       stagedRows.delete(IDEMPOTENT_GRANT_RECEIPTS_KEY);
     }
     const touchedKeys = new Set([...stagedRows.keys(), ...removedRows]);
+    // R16-P27: derive the exact index delta from the staged/removed rows when
+    // the caller omits one. touchedKeys is the complete mutation record of
+    // this plan (the ledger overlay key was deleted above; non-numeric ledger
+    // keys filter out), so omitting the delta no longer forces a full
+    // 31k-item index rebuild + full projection replace — e.g. receipt-prune
+    // commits are ledger-only and derive an empty delta. An explicit caller
+    // delta still wins. The periodic integrity self-check remains the net.
+    const numericDeltaID = (key) => {
+      const numericKey = Number(key);
+      return Number.isSafeInteger(numericKey) && numericKey > 0 ? numericKey : 0;
+    };
+    const derivedIndexDelta = {
+      upsertedIDs: [...stagedRows.keys()]
+        .filter((key) => !removedRows.has(key))
+        .map(numericDeltaID)
+        .filter((itemID) => itemID > 0),
+      removedIDs: [...removedRows].map(numericDeltaID).filter((itemID) => itemID > 0),
+    };
     const originals = new Map();
     for (const key of touchedKeys) {
       originals.set(key, {
@@ -1230,6 +1248,7 @@ function createItemRowMutationPlan() {
     try {
       committed = writeItems(baseItems, {
         ...writeOptions,
+        indexDelta: writeOptions.indexDelta || derivedIndexDelta,
         characterRecordInputChanges: { originals, unknownPreimage },
       });
     } catch (error) {

@@ -440,8 +440,8 @@
     "server/src/services/inventory/itemStore.js": {
       "baseSha256": "4fc086fff8515b814447bdc77f7b44d1cabcace8885e14cb294df33b5b8308c2",
       "subsystem": "platform",
-      "sourceSha256": "d846309d1794b55eea90e63af16a372e72176693cc4658e24ed16fe2d74d02cc",
-      "overlaySha256": "d846309d1794b55eea90e63af16a372e72176693cc4658e24ed16fe2d74d02cc"
+      "sourceSha256": "63a56c326219b8ced9efd0ab3e61cd157175ae7b27835283b4662c7a3be62b83",
+      "overlaySha256": "63a56c326219b8ced9efd0ab3e61cd157175ae7b27835283b4662c7a3be62b83"
     },
     "server/src/services/mail/mailState.js": {
       "baseSha256": "8548e10b6d1944a6138626ac6cc5830c2aeac782757010fb4bda2175024a4afa",
