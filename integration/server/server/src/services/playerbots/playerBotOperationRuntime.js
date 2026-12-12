@@ -17,6 +17,7 @@ function fitDoctrines() {
 // restart resumes instead of repeating it.
 
 const { createTableRepository } = require("../../gameStore/tableRepository");
+const { cloneValue } = require("../../common/clone"); // R16-P25: walk clone, identical JSON semantics to the round trips it replaces below
 const characterState = require("../character/characterState");
 const getCharacterRecord = (characterID) => {
   const reader = characterState.peekCharacterRecord || characterState.readSharedCharacterRecord || characterState.getCharacterRecord;
@@ -344,7 +345,7 @@ function listFitItemsMatching(itemStore, charID, locationID, predicate) {
 
 function writeOperationRecord(operation, options = {}) {
   const key = String(operation.characterID);
-  const record = JSON.parse(JSON.stringify(operation));
+  const record = cloneValue(operation);
   const result = repo.write(TABLE, `/${OPERATION_RECORD_PREFIX}${key}`, {
     playerBotOperationRecord: record,
   });
@@ -589,14 +590,14 @@ function peekOperation(characterID) {
 
 function getOperation(characterID) {
   const operation = readOperationRecord(characterID);
-  return operation ? JSON.parse(JSON.stringify(operation)) : null;
+  return operation ? cloneValue(operation) : null;
 }
 
 
 function listOperations() {
   return Object.values(readOperationMap())
     .filter((operation) => operation && operation.characterID)
-    .map((operation) => JSON.parse(JSON.stringify(operation)));
+    .map((operation) => cloneValue(operation));
 }
 
 function dashboardOperationFields(operation) {
@@ -882,11 +883,11 @@ function getDashboardOperationDetails(operationID) {
   if (!/^(?:OP|IC)[0-9]+-[0-9]+(?:-[a-z0-9-]+)?$/i.test(id)) return null;
   repo.ensureTable(OPERATION_HISTORY_TABLE);
   const archived = repo.read(OPERATION_HISTORY_TABLE, `/${id}`);
-  if (archived.success && archived.data) return JSON.parse(JSON.stringify(archived.data));
+  if (archived.success && archived.data) return cloneValue(archived.data);
   const operation = Object.values(readOperationMap()).find((entry) => String(entry && entry.operationID) === id);
-  if (operation) return JSON.parse(JSON.stringify(operation));
+  if (operation) return cloneValue(operation);
   const cycle = require("./playerBotIndustryCycleRuntime").listCycles().find((entry) => String(entry && entry.cycleID) === id);
-  return cycle ? JSON.parse(JSON.stringify({ ...cycle, operationID: cycle.cycleID, kind: "industry" })) : null;
+  return cycle ? cloneValue({ ...cycle, operationID: cycle.cycleID, kind: "industry" }) : null;
 }
 
 function getDashboardOperationsForCharacters(characterIDs = []) {
@@ -10904,7 +10905,7 @@ function formatOperationsSummary() {
 function retireOperationForRemovedPilot(characterID, reason = "The pilot was removed from the roster.") {
   const current = readOperationRecord(characterID);
   if (!current || !ACTIVE_STATUSES.has(current.status) && current.status !== "review" && current.status !== "blocked") return false;
-  const operation = JSON.parse(JSON.stringify(current));
+  const operation = cloneValue(current);
   operation.status = "stopped";
   operation.pending = null;
   operation.lastError = reason;

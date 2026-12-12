@@ -1321,7 +1321,13 @@ function completeSiteHazardDeathIdempotent(options = {}) {
     const plan = createItemRowMutationPlan();
     receipt.resultData = { settled: true };
     const attached = attachIdempotentInventoryReceipt(plan.items, receipt);
-    if (!plan.commit({ knownChangedPaths: [attached.path] })) return { success: false, errorMsg: "WRITE_ERROR" };
+    if (!plan.commit({
+      knownChangedPaths: [attached.path],
+      // R16-P26: only the receipts ledger row changed; no item row did, so
+      // declare the empty delta instead of forcing a full index rebuild and
+      // full projection replace on the next read.
+      indexDelta: { upsertedIDs: [], removedIDs: [] },
+    })) return { success: false, errorMsg: "WRITE_ERROR" };
     return { success: true, data: { settled: true } };
   });
 }
@@ -6734,7 +6740,11 @@ function grantItemToOwnerLocationIdempotent(
       if (matching.length) {
         receipt.resultData = { itemIDs: matching.map((item) => item.itemID), skippedExisting: true };
         const attached = attachIdempotentInventoryReceipt(items, receipt);
-        if (!writeItems(items, { knownChangedPaths: [attached.path] })) return { success: false, errorMsg: "WRITE_ERROR" };
+        if (!writeItems(items, {
+          knownChangedPaths: [attached.path],
+          // R16-P26: receipt-only write (existing items matched, nothing granted).
+          indexDelta: { upsertedIDs: [], removedIDs: [] },
+        })) return { success: false, errorMsg: "WRITE_ERROR" };
         flushIdempotentGrantReceiptBoundary(receiptKey);
         return { success: true, durable: true, receipt, data: { items: matching.map(cloneValue), quantity: 0, changes: [] } };
       }

@@ -374,8 +374,8 @@
     "server/src/services/corporation/corporationRuntimeState.js": {
       "baseSha256": "aec8ecfd921598122d4c81ee6971aa46bde3598a93430bc66b3ffad1764c8bfa",
       "subsystem": "corporation-sovereignty-structures",
-      "sourceSha256": "c6c6b1b949ef37800799d1588bfcbc22b5926666c1e537a796dab9cc0b437124",
-      "overlaySha256": "c6c6b1b949ef37800799d1588bfcbc22b5926666c1e537a796dab9cc0b437124"
+      "sourceSha256": "659991aabd9f5f840d9e0f4b7e43ddaffb1307c997029f553e06f87880984200",
+      "overlaySha256": "659991aabd9f5f840d9e0f4b7e43ddaffb1307c997029f553e06f87880984200"
     },
     "server/src/services/corporation/corporationState.js": {
       "baseSha256": "a9af8810337670079f036853f61cb9bb284f1031fedac24dcd298345e0df4b2b",
@@ -440,8 +440,8 @@
     "server/src/services/inventory/itemStore.js": {
       "baseSha256": "4fc086fff8515b814447bdc77f7b44d1cabcace8885e14cb294df33b5b8308c2",
       "subsystem": "platform",
-      "sourceSha256": "3193b1493a1ee760b9e0dd88b5a50d36c1d3eb926e01fab8d6cc06160d17c9ac",
-      "overlaySha256": "3193b1493a1ee760b9e0dd88b5a50d36c1d3eb926e01fab8d6cc06160d17c9ac"
+      "sourceSha256": "d846309d1794b55eea90e63af16a372e72176693cc4658e24ed16fe2d74d02cc",
+      "overlaySha256": "d846309d1794b55eea90e63af16a372e72176693cc4658e24ed16fe2d74d02cc"
     },
     "server/src/services/mail/mailState.js": {
       "baseSha256": "8548e10b6d1944a6138626ac6cc5830c2aeac782757010fb4bda2175024a4afa",
@@ -1291,8 +1291,8 @@
     },
     "server/src/services/playerbots/playerBotOperationRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "28ff209ac21a91967f815647f866ab1ca2c916ca8cce239050b74b540eadfa20",
-      "overlaySha256": "28ff209ac21a91967f815647f866ab1ca2c916ca8cce239050b74b540eadfa20",
+      "sourceSha256": "f0202bf02fbf1c0401fbd9ed7ab2f7ede49306cf04171508bf58e2584b1ff93e",
+      "overlaySha256": "f0202bf02fbf1c0401fbd9ed7ab2f7ede49306cf04171508bf58e2584b1ff93e",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotOpsSummary.js": {
