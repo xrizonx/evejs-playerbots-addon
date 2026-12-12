@@ -178,3 +178,16 @@ synced after verifying byte-identical pre-merge state (backup
 `20261212-193000-0e638361`); live dashboard payload under
 `server/playerbots-native/` has pre-existing local divergence from the
 repo add-on and was left untouched.
+
+### R16-P32 — route search parent pointers, redundant settlement clone (2026-12-12)
+
+`findStargateRoute` candidates copied `systemIDs`/`gates` arrays on
+every hop. Candidates now carry `parent`/`gate`/`hops`; heap order and
+frontier pruning are unchanged and the winning path materializes once
+at the destination (suffix caching preserved). Destination-gate lookup
+is lazy (only when the gate row lacks `destinationSolarSystemID`).
+Differential on the real galaxy (8,490 systems): 768 seeded routes
+byte-identical results, cold-search time 3160 ms → 1386 ms.
+Reprocessing `updateSettlement` no longer clones `current` a second
+time before handing it to the updater (already detached; live-only).
+Suite 840 — 805/0/35.

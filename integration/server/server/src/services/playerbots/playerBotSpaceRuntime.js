@@ -272,8 +272,12 @@ function routeSystemCost(systemID) {
   return ROUTE_SECURITY_COST.nullsec;
 }
 
+// R16-P32: candidates carry parent/gate/hops instead of copied path
+// arrays (a path copy per hop per candidate was the cold-search cost);
+// the heap/frontier pruning order is unchanged, paths materialize once
+// at the destination.
 function compareRouteCandidates(left, right) {
-  return left.cost - right.cost || left.gates.length - right.gates.length || left.sequence - right.sequence;
+  return left.cost - right.cost || left.hops - right.hops || left.sequence - right.sequence;
 }
 
 function freezeStargateRoute(route) {
@@ -1739,7 +1743,7 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
   // sec detour wins when it is available without making distant routes unbounded.
   const pending = [];
   let sequence = 0;
-  const initial = { systemID: startID, systemIDs: [startID], gates: [], cost: 0, sequence: sequence++ };
+  const initial = { systemID: startID, parent: null, gate: null, hops: 0, cost: 0, sequence: sequence++ };
   pushRouteCandidate(pending, initial);
   const routeFrontiersBySystem = new Map([[startID, [initial]]]);
   while (pending.length) {
@@ -1757,18 +1761,28 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
           risk: routeRiskForSystems(selfSystemIDs),
         });
       }
-      if (current.systemIDs.length > 2) {
+      // Materialize the winning path once (parent chain walk), then the
+      // suffix caching below works on the same arrays as before.
+      const pathSystemIDs = [];
+      const pathGates = [];
+      for (let node = current; node; node = node.parent) {
+        pathSystemIDs.push(node.systemID);
+        if (node.gate) pathGates.push(node.gate);
+      }
+      pathSystemIDs.reverse();
+      pathGates.reverse();
+      if (pathSystemIDs.length > 2) {
         let suffixCost = current.cost;
-        for (let i = 1; i < current.systemIDs.length - 1; i += 1) {
-          const hopSystemID = current.systemIDs[i];
+        for (let i = 1; i < pathSystemIDs.length - 1; i += 1) {
+          const hopSystemID = pathSystemIDs[i];
           suffixCost -= routeSystemCost(hopSystemID);
           const suffixKey = `${prefix}${hopSystemID}:${destinationID}`;
           if (!stargateRouteCache.has(suffixKey)) {
-            const suffixSystemIDs = current.systemIDs.slice(i);
+            const suffixSystemIDs = pathSystemIDs.slice(i);
             rememberStargateRoute(suffixKey, {
               success: true,
               systemIDs: suffixSystemIDs,
-              gates: current.gates.slice(i),
+              gates: pathGates.slice(i),
               risk: routeRiskForSystems(suffixSystemIDs),
               routeCost: suffixCost,
             });
@@ -1777,40 +1791,45 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
       }
       return rememberStargateRoute(cacheKey, {
         success: true,
-        systemIDs: current.systemIDs,
-        gates: current.gates,
-        risk: routeRiskForSystems(current.systemIDs),
+        systemIDs: pathSystemIDs,
+        gates: pathGates,
+        risk: routeRiskForSystems(pathSystemIDs),
         routeCost: current.cost,
       });
     }
-    if (current.gates.length >= MAX_STARGATE_ROUTE_HOPS) continue;
+    if (current.hops >= MAX_STARGATE_ROUTE_HOPS) continue;
     // worldData builds the per-system adjacency lists in itemID order once.
     // The alliance's Ansiblex bridges are links too.
     const gates = bridges && bridges.has(current.systemID)
       ? [...worldData.getStargatesForSystem(current.systemID), ...bridges.get(current.systemID)]
       : worldData.getStargatesForSystem(current.systemID);
     for (const gate of gates) {
-      const destinationGate = gate.ansiblex ? null : worldData.getStargateByID(gate.destinationID);
-      const nextSystemID = normalizePositiveID(gate.destinationSolarSystemID) ||
-        normalizePositiveID(destinationGate && destinationGate.solarSystemID);
+      // Resolve the destination gate only when the gate row itself does
+      // not name the destination system (the common case).
+      let nextSystemID = normalizePositiveID(gate.destinationSolarSystemID);
+      if (!nextSystemID && !gate.ansiblex) {
+        const destinationGate = worldData.getStargateByID(gate.destinationID);
+        nextSystemID = normalizePositiveID(destinationGate && destinationGate.solarSystemID);
+      }
       if (!nextSystemID) continue;
       if (avoidHighsec) {
         const nextSystem = worldData.getSolarSystemByID(nextSystemID);
         if (nextSystem && Number(nextSystem.security) >= 0.45) continue;
       }
       const cost = current.cost + routeSystemCost(nextSystemID);
-      const hops = current.gates.length + 1;
+      const hops = current.hops + 1;
       const frontier = routeFrontiersBySystem.get(nextSystemID) || [];
-      if (frontier.some((previous) => previous.cost <= cost && previous.gates.length <= hops)) continue;
+      if (frontier.some((previous) => previous.cost <= cost && previous.hops <= hops)) continue;
       const candidate = {
         systemID: nextSystemID,
-        systemIDs: [...current.systemIDs, nextSystemID],
-        gates: [...current.gates, gate],
+        parent: current,
+        gate,
+        hops,
         cost,
         sequence: sequence++,
       };
       routeFrontiersBySystem.set(nextSystemID, [
-        ...frontier.filter((previous) => !(cost <= previous.cost && hops <= previous.gates.length)),
+        ...frontier.filter((previous) => !(cost <= previous.cost && hops <= previous.hops)),
         candidate,
       ]);
       pushRouteCandidate(pending, candidate);

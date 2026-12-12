@@ -1525,8 +1525,8 @@
     },
     "server/src/services/playerbots/playerBotSpaceRuntime.js": {
       "baseSha256": null,
-      "sourceSha256": "372b8d966c34c988eaf38e56035b6edf75adf056447437859d93c6b5b75b09ec",
-      "overlaySha256": "372b8d966c34c988eaf38e56035b6edf75adf056447437859d93c6b5b75b09ec",
+      "sourceSha256": "df934a36048c47ce4219bdaa2bc7f3aafb3b1a0b177113cfe563f6efecced20b",
+      "overlaySha256": "df934a36048c47ce4219bdaa2bc7f3aafb3b1a0b177113cfe563f6efecced20b",
       "subsystem": "playerbots-core"
     },
     "server/src/services/playerbots/playerBotStatusRuntime.js": {
