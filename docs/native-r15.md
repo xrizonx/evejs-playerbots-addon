@@ -40,7 +40,8 @@ Paths start at `integration/server/server/src/`. For the playerbot rows, prepend
 
 - `tests/fighters-fight.test.cjs`, `tests/idle-combat-pilots.test.cjs`: include station planning and fitting dependencies in VM tests. `tests/structure-defense-and-orders.test.cjs`: supply stock through the snapshot interface.
 - `tests/dashboard-live.test.cjs`, `tests/scheduler-and-scene-tick.test.cjs`: provide the dashboard online-status stub and recognize Windows separators in scheduler logger mocks. Six previously failing tests now pass on Windows; production scheduler behavior is unchanged.
-- Latest full Windows run: 755 passed, 13 failed, 34 skipped (802 total). A social recruitment test failed in this run but passed previously; its variability needs investigation. Remaining failures include installer test doubles that use POSIX executables on Windows and platform-specific path expectations. No assertions were removed.
+- `tests/living-universe.test.cjs`: make the recruitment assertion deterministic by controlling and restoring the random draw; gameplay randomness is unchanged.
+- Latest full Windows run: 756 passed, 12 failed, 34 skipped (802 total). Remaining failures include installer test doubles that use POSIX executables on Windows and platform-specific path expectations. A `.cmd` wrapper experiment did not resolve the installer failures and was reverted. No assertions were removed.
 - `tools/playerbots/build-windows-native.py`: carry retired paths forward so upgrades from older versions can still disable cleanly. `dist/`: rebuild the Native ZIP and the outer add-on ZIP containing it.
 
 ## Server-side work tracked separately · not installed by this package
