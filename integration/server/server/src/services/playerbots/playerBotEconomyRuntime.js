@@ -411,6 +411,27 @@ function listPlayerBuyPriceQuotes(limit = 50, typeID = null, regionID = null) {
 // Read-only supply used to plan a bot's shopping destination. The trade
 // authority still validates the live order when a purchase is submitted; this
 // query prevents a pilot from routing to a hub that does not stock its kit.
+// Catalog eligibility needs a boolean, not a universe-wide array of orders.
+function queryHasSellOffer(database, typeID, regionIDs) {
+  const id = Math.trunc(Number(typeID)) || 0;
+  if (!database || !id) return false;
+  const { sql, regions } = buildSellOffersQuery(regionIDs);
+  const statement = database.prepare(`SELECT 1 FROM (${sql}) WHERE stationID != 0 AND price > 0 AND quantity > 0 LIMIT 1`);
+  return Boolean(statement.get(...regions, id, ...regions, id));
+}
+
+function hasSellOffer(typeID) {
+  const id = Math.trunc(Number(typeID)) || 0;
+  if (!id) return false;
+  const cached = readMarketSupplyCache(marketSupplyCache, id);
+  if (cached) return cached.some((offer) => Number(offer && offer.quantity) > 0);
+  try {
+    return queryHasSellOffer(openMarketDatabase(), id, getMarketSupplyRegionIDs());
+  } catch (_) {
+    return listSellOffers(id).some((offer) => Number(offer && offer.quantity) > 0);
+  }
+}
+
 function listSellOffers(typeID) {
   const numericTypeID = Math.trunc(Number(typeID)) || 0;
   if (!numericTypeID) return [];
@@ -1200,6 +1221,7 @@ module.exports = {
   isJitaStation,
   findSellStationsForPackage,
   findBestJitaSeedStation,
+  hasSellOffer,
   listSellOffers,
   sumStationSellOffers,
   getSeedReferencePrice,

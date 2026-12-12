@@ -26,6 +26,12 @@ Paths start at `integration/server/server/src/`. For the playerbot rows, prepend
 | `ProfilerRuntime` | Normalize Windows separators for attribution without rewriting the source profile. |
 | `TradeRunRuntime` | Cache hub plans and retry prewarming so successive traders can share market work. |
 
+## R16 follow-up · allocation pressure
+
+- `structure/structureState.js`: filter by system before copying. A local synthetic sweep made 105 copies instead of 14,000 with the same eight refreshes and results.
+- `playerbots/playerBotFitCatalogRuntime.js` and `playerbots/playerBotEconomyRuntime.js`: check cached offers first, then stop SQL at the first eligible offer. This avoids allocating all station rows to answer a yes/no question. It does not change purchase validation.
+- `tests/catalog-and-structures.test.cjs`: compare seed and player-order presence against the full list and verify refresh, destruction and copy isolation. Fixture results are not live stall measurements.
+
 ## Packaging and tests
 
 - `windows-native/evejs-launcher.mod.json`, `windows-native/README.md`, `README.md`, `CHANGELOG.md`: identify the Native candidate; the shared add-on remains 0.2.152.
