@@ -191,3 +191,16 @@ byte-identical results, cold-search time 3160 ms → 1386 ms.
 Reprocessing `updateSettlement` no longer clones `current` a second
 time before handing it to the updater (already detached; live-only).
 Suite 840 — 805/0/35.
+
+### R16-P34 — route-search static-data memoization (2026-12-12)
+
+`findStargateRoute` (5.2% of profile samples, 108.5 s clipped in P33) re-read
+every system's security via `worldData.getSolarSystemByID` (Map walk per hop)
+and re-spread the stargate adjacency array per hop (44.7 s clipped). Both
+are static game data for the process (worldData builds once and never
+invalidates), so P34 memoizes per system ID: `routeSystemSecurityCache`
+(security per system ID) and `routeStargateAdjacencyCache` (frozen adjacency
+arrays). The avoidHighsec per-hop check now uses the cached security value.
+Differential on the real galaxy: 768 seeded routes identical results before
+and after; cold-search time 3160 ms (baseline) → 1386 ms (P32) → 1187 ms
+(P34). Suite 840 — 805/0/35. Live tree synced; mirror byte-identical in p10.

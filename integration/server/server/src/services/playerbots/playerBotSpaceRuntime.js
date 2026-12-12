@@ -106,6 +106,10 @@ const ROUTE_SECURITY_COST = Object.freeze({ highsec: 1, lowsec: 3, nullsec: 9 })
 const actorSessions = new Map();
 const registeredActors = new Map();
 const stargateRouteCache = new Map();
+// R16-P34: static route data memoized per system ID for the process lifetime
+// (worldData static tables never invalidate in-process).
+const routeSystemSecurityCache = new Map();
+const routeStargateAdjacencyCache = new Map();
 let desiredConnectedCharacterIDs = new Set();
 let lastConnectionPlan = null;
 const SHUTDOWN_TIMEOUT_MS = 5_000;
@@ -238,10 +242,20 @@ function resolveInterdictionNavigation(scene, entity, target) {
 }
 
 function getSystemRouteSecurity(systemID) {
-  const system = worldData.getSolarSystemByID(Number(systemID));
-  if (!system) return -1;
-  const security = Number(system && system.security);
-  return Number.isFinite(security) ? security : -1;
+  const id = Number(systemID) || 0;
+  if (!id) return -1;
+  // R16-P34: route search re-reads every system's security per hop; system
+  // security is static game data for the process (see worldData comment at
+  // playerBotSpaceRuntime.js top), so memoize per system ID instead of
+  // repeated ensureLoaded() + Map.get() walks. Identical values.
+  const cached = routeSystemSecurityCache.get(id);
+  if (cached !== undefined) return cached;
+  const system = worldData.getSolarSystemByID(id);
+  const security = system
+    ? Number.isFinite(Number(system.security)) ? Number(system.security) : -1
+    : -1;
+  routeSystemSecurityCache.set(id, security);
+  return security;
 }
 
 function routeRiskForSystems(systemIDs = []) {
@@ -270,6 +284,19 @@ function routeSystemCost(systemID) {
   if (security >= 0.45) return ROUTE_SECURITY_COST.highsec;
   if (security > 0) return ROUTE_SECURITY_COST.lowsec;
   return ROUTE_SECURITY_COST.nullsec;
+}
+
+// R16-P34: worldData.getStargatesForSystem returns a fresh spread copy on
+// every call; topology is static for the process, so memoize per system ID
+// and return the shared frozen array (only ever iterated).
+function getRouteStargatesForSystem(systemID) {
+  const id = Number(systemID) || 0;
+  if (!id) return [];
+  const cached = routeStargateAdjacencyCache.get(id);
+  if (cached) return cached;
+  const gates = Object.freeze([...worldData.getStargatesForSystem(id)]);
+  routeStargateAdjacencyCache.set(id, gates);
+  return gates;
 }
 
 // R16-P32: candidates carry parent/gate/hops instead of copied path
@@ -1801,8 +1828,8 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
     // worldData builds the per-system adjacency lists in itemID order once.
     // The alliance's Ansiblex bridges are links too.
     const gates = bridges && bridges.has(current.systemID)
-      ? [...worldData.getStargatesForSystem(current.systemID), ...bridges.get(current.systemID)]
-      : worldData.getStargatesForSystem(current.systemID);
+      ? [...getRouteStargatesForSystem(current.systemID), ...bridges.get(current.systemID)]
+      : getRouteStargatesForSystem(current.systemID);
     for (const gate of gates) {
       // Resolve the destination gate only when the gate row itself does
       // not name the destination system (the common case).
@@ -1813,8 +1840,7 @@ function findStargateRoute(fromSystemID, toSystemID, options = {}) {
       }
       if (!nextSystemID) continue;
       if (avoidHighsec) {
-        const nextSystem = worldData.getSolarSystemByID(nextSystemID);
-        if (nextSystem && Number(nextSystem.security) >= 0.45) continue;
+        if (getSystemRouteSecurity(nextSystemID) >= 0.45) continue;
       }
       const cost = current.cost + routeSystemCost(nextSystemID);
       const hops = current.hops + 1;
