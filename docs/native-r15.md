@@ -135,3 +135,31 @@ comparable across boots without matched conditions):
 
 Two VM test harnesses gained faithful `common/clone` stubs (stock core is
 not part of the overlay). Suite 767/0/35; packages rebuilt.
+
+### R16-P29/P30 — remaining JSON round trips, overlay clone.js, shared character reads (2026-12-12)
+
+- Guarded `JSON.parse(JSON.stringify(...))` sites in AllianceFormation,
+  Grievance, Provisioning (×2), Planetary and ProjectStore now use the
+  common walk clone; LocalDefenseConfig's normalize return likewise.
+  CoordinatorPlanner was reverted: its test encodes a load-nothing
+  invariant for the coordinator process, which wins.
+- `server/src/common/clone.js` is now carried in the overlay/manifest
+  (byte-identical stock file, subsystem "platform", baseSha256 null) so
+  shipped bot modules can require the walk clone in real installs and in
+  tests that load the integration tree directly. Two VM harnesses gained
+  stubs (corporation-scale dependencies; granularity compileBotModule
+  default), one source-text assertion updated (d80-overload).
+- Scalar-only `getCharacterRecord` deep-clone reads in ChatRuntime (7),
+  CorpSkins (2), AllianceFormation, BrainBridge, CorporationPriorities
+  and AddonApi now prefer `readSharedCharacterRecord` (frozen normalized,
+  identical values), then peek, then the cloning getter — the same
+  fallback shape other bot runtimes already use.
+- Audited and left alone: dungeon `normalizeSpawnState` deep clone
+  (nested spawnState objects are mutated in place, e.g.
+  `spawnState.missionMining.objectiveCompletedAtMs ||=` — a shallow copy
+  would corrupt the persisted base row); core snapshot APIs
+  (mission/skill/corp state) legitimately return detached copies;
+  Interrupt/LocalDefense clone helpers (small payloads, many harnesses).
+
+Suite 802 tests — 767 pass / 0 fail / 35 skipped; packages rebuilt
+(addon 310 manifest files; windows payload includes clone.js).
