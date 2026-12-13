@@ -43,7 +43,7 @@ const state = {
   failures: 0,
   disabledUntil: 0,
   localLog: new Map(), // systemID -> [{ from, text }]
-  stats: { sent: 0, lines: 0, commands: 0, errors: 0, heard: 0, rawLocal: 0, rawChannel: 0, pms: 0, lastLocal: "" },
+  stats: { sent: 0, lines: 0, commands: 0, errors: 0, heard: 0, rawLocal: 0, rawChannel: 0, pms: 0, lastLocal: "", probesAnswered: 0 },
   lastError: null,
   brainOnline: null, // null until the first answer
   preferredWork: new Map(), // characterID -> { kind, until }
@@ -546,6 +546,9 @@ async function buildSnapshotAsync() {
     const presenceMap = {};
     const operationMap = {};
     const shipTypeMap = {};
+    const shipNameMap = {};
+    const walletBandMap = {};
+    const situationMap = {};
     for (const bot of roster) {
       const presence = space.getBotPresenceInfo(bot);
       if (presence) presenceMap[bot.characterID] = { solarSystemID: presence.solarSystemID, inSpace: presence.inSpace };
@@ -553,7 +556,18 @@ async function buildSnapshotAsync() {
       if (operation) operationMap[bot.characterID] = { kind: operation.kind, stage: operation.stage, status: operation.status };
       const rec = readChar(positive(bot.characterID)) || {};
       const shipTypeID = positive(rec.shipTypeID);
-      if (shipTypeID) shipTypeMap[bot.characterID] = shipTypeID;
+      if (shipTypeID) {
+        shipTypeMap[bot.characterID] = shipTypeID;
+        try { shipNameMap[bot.characterID] = String((require("../inventory/itemTypeRegistry").resolveItemByTypeID(shipTypeID) || {}).name || ""); } catch (_) { shipNameMap[bot.characterID] = ""; }
+      }
+      try { walletBandMap[bot.characterID] = String(require("./playerBotBrainBridge").walletBand ? require("./playerBotBrainBridge").walletBand(bot) : ""); } catch (_) { walletBandMap[bot.characterID] = ""; }
+      let known = null;
+      try { known = require("./playerBotBrainContextRuntime").situation(bot); } catch (_) { known = null; }
+      if (known) {
+        situationMap[bot.characterID] = { text: known.text || "", grid: known.grid || null, fight: known.fight === true };
+      } else {
+        situationMap[bot.characterID] = { text: "", grid: null, fight: false };
+      }
     }
 
     // Player sessions
@@ -667,6 +681,9 @@ async function buildSnapshotAsync() {
       presenceMap,
       operationMap,
       shipTypeMap,
+      shipNameMap,
+      walletBandMap,
+      situationMap,
       watchedSystems: [...watched],
       playerSessions,
       corporationData,
@@ -738,7 +755,6 @@ function askLine(bot, kind, values, waitMs) {
       context: values,
     });
     if (urgent) {
-      if (state.timer) { clearTimeout(state.timer); state.timer = null; }
       state.timer = setTimeout(() => { state.timer = null; flush().catch(() => {}); }, 50);
       if (state.timer.unref) state.timer.unref();
     }

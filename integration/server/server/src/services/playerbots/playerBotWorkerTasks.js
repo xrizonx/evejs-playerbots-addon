@@ -743,6 +743,9 @@ function buildBrainSnapshot(payload = {}) {
     presenceMap,    // characterID -> { solarSystemID, inSpace }
     operationMap,   // characterID -> { kind, stage, status } | null
     shipTypeMap,    // characterID -> shipTypeID | 0
+    shipNameMap,    // characterID -> ship name
+    walletBandMap,  // characterID -> wallet band (broke/modest/comfortable/rich)
+    situationMap,   // characterID -> { text, grid, fight }
     watchedSystems, // Set of systemIDs
     playerSessions, // [{ characterID, characterName, corporationID, systemID, inSpace, lastSpokeAt }]
     corporationData,// [{ corporationID, members, specialties, hostile, name, shipStyle, coalition, alliance }]
@@ -769,8 +772,9 @@ function buildBrainSnapshot(payload = {}) {
     const presence = presenceMap[bot.characterID];
     if (!presence || !watchedSystems.has(positive(presence.solarSystemID))) continue;
     const operation = operationMap[bot.characterID] || null;
-    const shipTypeID = positive(shipTypeMap[bot.characterID] || 0);
-    // Ship name would need to be pre-resolved or we skip it here
+    const shipName = shipNameMap[bot.characterID] || "";
+    const walletBand = walletBandMap[bot.characterID] || "";
+    const situation = situationMap[bot.characterID] || { text: "", grid: null, fight: false };
     out.push({
       characterID: positive(bot.characterID),
       name: bot.characterName,
@@ -778,13 +782,13 @@ function buildBrainSnapshot(payload = {}) {
       specialty: bot.specialty,
       systemID: positive(presence.solarSystemID),
       inSpace: presence.inSpace === true,
-      ship: shipTypeID ? shipTypeID : "", // Will be resolved on main thread if needed
+      ship: shipName,
       job: operation ? { kind: operation.kind, stage: operation.stage, status: operation.status } : null,
       idle: !operation || !["active", "holding"].includes(operation.status),
-      wallet: "", // Will be filled on main thread
-      situation: "", // Will be filled on main thread
-      grid: null,
-      fight: false,
+      wallet: walletBand,
+      situation: situation.text,
+      grid: situation.grid,
+      fight: situation.fight === true,
     });
   }
 
