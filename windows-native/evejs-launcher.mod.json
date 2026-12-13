@@ -544,7 +544,7 @@
         "description": "Model the brain uses for chat and job picks, for example qwen2.5:14b on Ollama or minimaxai/minimax-m3.1-flash on the NVIDIA build API."
       },
       {
-        "label": "API address",
+        "label": "Model server API address",
         "group": "Brain model server",
         "type": "string",
         "id": "brainApiUrl",
@@ -555,7 +555,7 @@
         "restart": "game_server",
         "default": "",
         "maxLength": 256,
-        "description": "Base address of the model server. Leave empty for the provider's own address (https://api.openai.com/v1 for OpenAI, https://api.anthropic.com for Claude). For Ollama this is http://host:11434 or http://host:3000/ollama for Open WebUI."
+        "description": "Base address of the MODEL SERVER (NVIDIA, OpenAI, Anthropic, Ollama, OpenRouter, vLLM, llama.cpp). Leave empty for the provider's default (https://api.openai.com/v1 for OpenAI, https://api.anthropic.com for Claude). For Ollama: http://host:11434 or http://host:3000/ollama for Open WebUI. Example for NVIDIA: https://integrate.api.nvidia.com/v1"
       },
       {
         "label": "API key",
@@ -569,7 +569,7 @@
         "restart": "game_server",
         "default": "",
         "maxLength": 512,
-        "description": "API key for the model server. Stored in config/playerbots-native.json on this PC only; never part of the add-on. Ollama does not need one (only Open WebUI and hosted APIs do)."
+        "description": "API key for the MODEL SERVER. Stored in config/playerbots-native.json on this PC only; never part of the add-on. Ollama does not need one (only Open WebUI and hosted APIs do)."
       },
       {
         "label": "Brain lines at once",
@@ -602,7 +602,7 @@
         "description": "Longest the brain waits for one model line before falling back to a built-in bot line. Remote APIs benefit from a higher value than a local GPU."
       },
       {
-        "label": "Model server address",
+        "label": "Brain service address",
         "group": "Brain model server",
         "type": "string",
         "id": "brainUrl",
@@ -613,7 +613,7 @@
         "restart": "game_server",
         "default": "",
         "maxLength": 256,
-        "description": "Address of an existing brain service to use instead of starting a local one, for example http://host:26010. Leave empty to start a local brain on the Brain listen port."
+        "description": "Address of an EXISTING BRAIN SERVICE to use instead of starting a local one (e.g. http://host:26010). Leave EMPTY to start a local brain on the Brain listen port above. This is NOT the model server address."
       },
       {
         "label": "Chat model",
