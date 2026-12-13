@@ -7,130 +7,40 @@ const { runTaskSync } = require("./playerBotWorkerTasks");
 
 const POOL_SYMBOL = Symbol.for("evejs.playerbots.computePool.v1");
 const DEFAULT_WORKER_FILE = path.join(__dirname, "playerBotWorkerTasks.js");
-// Total old-generation heap the pool may hold across all its workers. The
-// server itself runs with a much larger heap (8 GB by default), so the
-// workers must not be allowed to add an unbounded multiple of it when the
-// pool scales with the host's thread count. Default 3 GB budget allows
-// more workers on large hosts; each worker gets a proportional share.
-const WORKER_HEAP_BUDGET_MB = 3072;
-const WORKER_HEAP_MIN_MB = 64;
-// Per-worker cap raised to 256 MB so large workloads (rankings, trade
-// precompute with many hubs) don't OOM. The pool budget still limits the
-// total across all workers.
-const WORKER_HEAP_MAX_MB = 256;
-
-// Task priority levels for adaptive scheduling
-const TASK_PRIORITY = Object.freeze({
-  CRITICAL: 0,      // Player-visible, combat, navigation
-  HIGH: 1,          // Economy, market, player interactions
-  NORMAL: 2,        // Corporation planning, industry
-  LOW: 3,           // Background analysis, rankings
-  MAINTENANCE: 4,   // Cleanup, cache warming
-});
-
-// Workload class for task categorization
-const WORKLOAD_CLASS = Object.freeze({
-  GAMEPLAY: "gameplay",
-  ECONOMY: "economy",
-  CORPORATE: "corporate",
-  BACKGROUND: "background",
-  MAINTENANCE: "maintenance",
-});
-
-// Task metadata registry for scheduling decisions
-const TASK_REGISTRY = {
-  colonyFindBestSpot: { priority: TASK_PRIORITY.NORMAL, class: WORKLOAD_CLASS.BACKGROUND, estimatedMs: 500 },
-  industryEvaluateCandidates: { priority: TASK_PRIORITY.HIGH, class: WORKLOAD_CLASS.ECONOMY, estimatedMs: 200 },
-  tradePrecomputeHubPlans: { priority: TASK_PRIORITY.HIGH, class: WORKLOAD_CLASS.ECONOMY, estimatedMs: 300 },
-  rankingsBuildBoards: { priority: TASK_PRIORITY.LOW, class: WORKLOAD_CLASS.BACKGROUND, estimatedMs: 400 },
-  killSummarySortBoards: { priority: TASK_PRIORITY.LOW, class: WORKLOAD_CLASS.BACKGROUND, estimatedMs: 100 },
-  marketScanSupply: { priority: TASK_PRIORITY.HIGH, class: WORKLOAD_CLASS.ECONOMY, estimatedMs: 500 },
-  routePlanMany: { priority: TASK_PRIORITY.CRITICAL, class: WORKLOAD_CLASS.GAMEPLAY, estimatedMs: 100 },
-  skillOptimizeMany: { priority: TASK_PRIORITY.NORMAL, class: WORKLOAD_CLASS.CORPORATE, estimatedMs: 200 },
-};
 
 function defaultWorkerCount() {
   const parallel = typeof os.availableParallelism === "function"
     ? os.availableParallelism()
     : (Array.isArray(os.cpus()) ? os.cpus().length : 2);
-  // Look up how many threads the host offers and use 85% of them as the
-  // compute-worker baseline. The game thread, the save worker and the main
-  // process keep the remaining 15%, so off-loaded add-on work (colony spot
-  // search, industry candidate evaluation, trade hub precompute, ranking
-  // boards, market scanning, route planning, skill optimization) never starves
-  // the server's own ticks. Workers spawn lazily -- idle cost is zero until a
-  // workload is actually queued -- so a high ceiling only matters at high bot
-  // count, not at idle. 128 is an absolute ceiling to prevent worker explosion
-  // on very large hosts.
-  const wanted = Math.trunc(Number(process.env.EVEJS_PLAYERBOTS_COMPUTE_THREADS) || 0);
-  if (wanted > 0) return Math.min(128, wanted);
-  return Math.max(1, Math.min(128, Math.floor((Number(parallel) || 2) * 0.85)));
-}
-
-// Adaptive worker count based on system load
-function adaptiveWorkerCount(baseCount) {
-  try {
-    const loadController = require("./playerBotLoadController");
-    const status = loadController.getPlayerBotLoadController().getStatus();
-    const eventLoopP95 = status.eventLoopP95Ms || 0;
-    const heapPercent = status.heapPercent || 0;
-    
-    // Reduce workers if event loop is lagging or heap is high
-    let multiplier = 1.0;
-    if (eventLoopP95 > 100) multiplier *= 0.7;
-    else if (eventLoopP95 > 50) multiplier *= 0.85;
-    if (heapPercent > 85) multiplier *= 0.7;
-    else if (heapPercent > 75) multiplier *= 0.85;
-    
-    return Math.max(1, Math.min(128, Math.floor(baseCount * multiplier)));
-  } catch (_) {
-    return baseCount;
-  }
-}
-
-// Per-worker old-generation limit. An explicit per-worker setting always
-// wins. Otherwise the shared budget is split across the pool, so raising the
-// worker count on a big host never multiplies the pool's total heap: 20
-// workers on a 24-thread host get about 102 MB each and the pool stays
-// inside its 2 GB budget.
-function workerHeapLimitMb(maxWorkers) {
-  const explicit = Math.trunc(Number(
-    process.env.EVEJS_PLAYER_BOTS_COMPUTE_MAX_OLD_SPACE_MB ??
-      process.env.EVEJS_PLAYERBOTS_COMPUTE_MAX_OLD_SPACE_MB,
-  ) || 0);
-  if (explicit > 0) return Math.max(WORKER_HEAP_MIN_MB, explicit);
-  const budget = Math.max(
-    WORKER_HEAP_MIN_MB,
-    Math.trunc(Number(process.env.EVEJS_PLAYERBOTS_COMPUTE_HEAP_BUDGET_MB) || WORKER_HEAP_BUDGET_MB),
-  );
-  const share = Math.floor(budget / Math.max(1, Math.trunc(Number(maxWorkers) || 1)));
-  return Math.min(WORKER_HEAP_MAX_MB, Math.max(WORKER_HEAP_MIN_MB, share));
+  const totalCores = Number(parallel) || 2;
+  // Default: use 85% of available cores, reserving ~15% for game thread, save worker, and OS.
+  // Configurable via EVEJS_PLAYERBOTS_COMPUTE_THREADS_PERCENT (0-100).
+  // Explicit override via EVEJS_PLAYERBOTS_COMPUTE_THREADS still takes precedence.
+  const explicitWanted = Math.trunc(Number(process.env.EVEJS_PLAYERBOTS_COMPUTE_THREADS) || 0);
+  if (explicitWanted > 0) return Math.min(32, explicitWanted);
+  const percent = Math.max(1, Math.min(100, Math.trunc(Number(process.env.EVEJS_PLAYERBOTS_COMPUTE_THREADS_PERCENT) || 85)));
+  const calculated = Math.max(1, Math.trunc((totalCores * percent) / 100));
+  // Cap at 32 to avoid excessive thread creation on very large systems.
+  return Math.min(32, calculated);
 }
 
 function createComputePool(options = {}) {
-  const baseWorkerCount = Math.max(1, Math.trunc(Number(options.maxWorkers) || defaultWorkerCount()));
-  const maxQueue = Math.max(1, Math.trunc(Number(options.maxQueue) || 256));
+  const maxWorkers = Math.max(1, Math.trunc(Number(options.maxWorkers) || defaultWorkerCount()));
+  // Scale queue with workers: more workers can handle more concurrent tasks.
+  const maxQueue = Math.max(1, Math.trunc(Number(options.maxQueue) || (maxWorkers * 16)));
   const timeoutMs = Math.max(1, Math.trunc(Number(options.timeoutMs) || 5000));
   const fallbackSync = options.fallbackSync !== false;
   const workerFile = options.workerFile ? path.resolve(options.workerFile) : DEFAULT_WORKER_FILE;
   const workerEnv = options.env;
 
   const workers = [];
-  const queues = {
-    [TASK_PRIORITY.CRITICAL]: [],
-    [TASK_PRIORITY.HIGH]: [],
-    [TASK_PRIORITY.NORMAL]: [],
-    [TASK_PRIORITY.LOW]: [],
-    [TASK_PRIORITY.MAINTENANCE]: [],
-  };
+  const queue = [];
   let nextTaskID = 1;
   let shutDown = false;
   let shutdownPromise = null;
   let completed = 0;
   let failed = 0;
   let fallbacks = 0;
-  let adaptiveWorkerTimer = null;
-  let currentMaxWorkers = baseWorkerCount;
 
   function isEnabled() {
     if (shutDown) return false;
@@ -144,10 +54,6 @@ function createComputePool(options = {}) {
     const err = new Error(message);
     if (code) err.code = code;
     return err;
-  }
-
-  function getTaskMeta(task) {
-    return TASK_REGISTRY[task] || { priority: TASK_PRIORITY.NORMAL, class: WORKLOAD_CLASS.BACKGROUND, estimatedMs: 100 };
   }
 
   function resolveOrFallback(entry, err, allowFallback) {
@@ -179,7 +85,15 @@ function createComputePool(options = {}) {
   }
 
   function spawnWorker() {
-    const maxOldGenerationSizeMb = workerHeapLimitMb(currentMaxWorkers);
+    const maxOldGenerationSizeMb = Math.max(
+      64,
+      Math.trunc(
+        Number(
+          process.env.EVEJS_PLAYER_BOTS_COMPUTE_MAX_OLD_SPACE_MB ??
+            process.env.EVEJS_PLAYERBOTS_COMPUTE_MAX_OLD_SPACE_MB,
+        ) || 128,
+      ),
+    );
     const workerOpts = {
       execArgv: [],
       env: {
@@ -204,14 +118,8 @@ function createComputePool(options = {}) {
         clearTaskTimer(active);
         resolveOrFallback(active, makeError(reason, code), !shutDown);
       }
-      if (!shutDown) {
-        // Re-check queues for any priority
-        for (const priority of Object.keys(queues).sort((a, b) => a - b)) {
-          if (queues[priority].length > 0) {
-            dispatch();
-            break;
-          }
-        }
+      if (!shutDown && queue.length > 0) {
+        dispatch();
       }
     };
 
@@ -251,28 +159,6 @@ function createComputePool(options = {}) {
     return slot;
   }
 
-  // Adaptive worker scaling based on load
-  function startAdaptiveScaling() {
-    if (adaptiveWorkerTimer) return;
-    adaptiveWorkerTimer = setInterval(() => {
-      if (shutDown) {
-        clearInterval(adaptiveWorkerTimer);
-        adaptiveWorkerTimer = null;
-        return;
-      }
-      const newCount = adaptiveWorkerCount(baseWorkerCount);
-      if (newCount !== currentMaxWorkers) {
-        currentMaxWorkers = newCount;
-        // Spawn new workers if needed
-        while (workers.length < currentMaxWorkers && !shutDown) {
-          spawnWorker();
-        }
-        // Dispatch any waiting tasks
-        dispatch();
-      }
-    }, 30000); // Check every 30 seconds
-  }
-
   function assignToSlot(slot, entry) {
     slot.current = entry;
     entry.timer = setTimeout(() => {
@@ -285,7 +171,7 @@ function createComputePool(options = {}) {
         if (terminated && typeof terminated.catch === "function") terminated.catch(() => {});
       } catch (_) { /* ignore termination error */ }
       resolveOrFallback(entry, makeError(`COMPUTE_TASK_TIMEOUT: Compute task ${entry.task} timed out after ${timeoutMs}ms`, "COMPUTE_TASK_TIMEOUT"), !shutDown);
-      if (!shutDown) dispatch();
+      if (!shutDown && queue.length > 0) dispatch();
     }, timeoutMs);
     if (typeof entry.timer.unref === "function") entry.timer.unref();
 
@@ -295,27 +181,23 @@ function createComputePool(options = {}) {
       slot.current = null;
       clearTaskTimer(entry);
       resolveOrFallback(entry, postError, true);
-      if (!shutDown) dispatch();
+      if (!shutDown && queue.length > 0) dispatch();
     }
   }
 
   function dispatch() {
-    if (shutDown) return;
-    // Process queues in priority order
-    for (const priority of Object.keys(queues).sort((a, b) => a - b)) {
-      const queue = queues[priority];
-      while (queue.length > 0) {
-        let slot = workers.find((candidate) => !candidate.dead && !candidate.current);
-        if (!slot) {
-          if (workers.length < currentMaxWorkers) {
-            slot = spawnWorker();
-          } else {
-            return; // No available workers, wait for next dispatch
-          }
+    if (shutDown || queue.length === 0) return;
+    while (queue.length > 0) {
+      let slot = workers.find((candidate) => !candidate.dead && !candidate.current);
+      if (!slot) {
+        if (workers.length < maxWorkers) {
+          slot = spawnWorker();
+        } else {
+          break;
         }
-        const next = queue.shift();
-        assignToSlot(slot, next);
       }
+      const next = queue.shift();
+      assignToSlot(slot, next);
     }
   }
 
@@ -336,10 +218,7 @@ function createComputePool(options = {}) {
       return Promise.reject(err);
     }
 
-    const meta = getTaskMeta(task);
-    const priority = meta.priority;
-
-    if (queues[priority].length >= maxQueue) {
+    if (queue.length >= maxQueue) {
       const err = makeError(`COMPUTE_POOL_QUEUE_FULL: Compute worker queue full (${maxQueue})`, "COMPUTE_POOL_QUEUE_FULL");
       if (fallbackSync) {
         fallbacks += 1;
@@ -362,20 +241,16 @@ function createComputePool(options = {}) {
         resolve,
         reject,
         timer: null,
-        priority,
-        class: meta.class,
-        estimatedMs: meta.estimatedMs,
       };
-      queues[priority].push(entry);
+      queue.push(entry);
       dispatch();
     });
   }
 
   async function runOrNull(task, payload) {
-    if (!isEnabled()) return null;
-    const meta = getTaskMeta(task);
-    const priority = meta.priority;
-    if (queues[priority].length >= maxQueue) return null;
+    if (!isEnabled() || queue.length >= maxQueue) {
+      return null;
+    }
     try {
       return await new Promise((resolve, reject) => {
         const entry = {
@@ -385,11 +260,8 @@ function createComputePool(options = {}) {
           resolve,
           reject,
           timer: null,
-          priority,
-          class: meta.class,
-          estimatedMs: meta.estimatedMs,
         };
-        queues[priority].push(entry);
+        queue.push(entry);
         dispatch();
       });
     } catch (_) {
@@ -399,14 +271,8 @@ function createComputePool(options = {}) {
 
   function getStats() {
     let inFlight = 0;
-    const queuedByPriority = {};
-    for (const priority of Object.keys(queues)) {
-      queuedByPriority[priority] = queues[priority].length;
-      for (const slot of workers) {
-        if (!slot.dead && slot.current && slot.current.priority === Number(priority)) {
-          inFlight += 1;
-        }
-      }
+    for (const slot of workers) {
+      if (!slot.dead && slot.current) inFlight += 1;
     }
     return {
       enabled: isEnabled(),
@@ -414,33 +280,28 @@ function createComputePool(options = {}) {
       failed,
       fallbacks,
       inFlight,
-      queued: queuedByPriority,
-      queuedTotal: Object.values(queuedByPriority).reduce((a, b) => a + b, 0),
+      queued: queue.length,
       workers: workers.filter((slot) => !slot.dead).length,
-      maxWorkers: currentMaxWorkers,
-      baseWorkers: baseWorkerCount,
+      maxWorkers,
       maxQueue,
       timeoutMs,
-      adaptiveScaling: adaptiveWorkerTimer !== null,
+      config: {
+        totalCores: (typeof os.availableParallelism === "function" ? os.availableParallelism() : (Array.isArray(os.cpus()) ? os.cpus().length : 2)),
+        computePercent: Math.max(1, Math.min(100, Math.trunc(Number(process.env.EVEJS_PLAYERBOTS_COMPUTE_THREADS_PERCENT) || 85))),
+        explicitOverride: Math.trunc(Number(process.env.EVEJS_PLAYERBOTS_COMPUTE_THREADS) || 0),
+      },
     };
   }
 
   async function shutdown() {
     if (shutdownPromise) return shutdownPromise;
-    if (adaptiveWorkerTimer) {
-      clearInterval(adaptiveWorkerTimer);
-      adaptiveWorkerTimer = null;
-    }
     shutDown = true;
     shutdownPromise = (async () => {
-      // Reject all queued tasks
-      for (const priority of Object.keys(queues)) {
-        while (queues[priority].length > 0) {
-          const entry = queues[priority].shift();
-          clearTaskTimer(entry);
-          failed += 1;
-          entry.reject(makeError("Compute worker pool shut down", "COMPUTE_POOL_SHUTDOWN"));
-        }
+      while (queue.length > 0) {
+        const entry = queue.shift();
+        clearTaskTimer(entry);
+        failed += 1;
+        entry.reject(makeError("Compute worker pool shut down", "COMPUTE_POOL_SHUTDOWN"));
       }
       const activeSlots = [...workers];
       workers.length = 0;
@@ -460,9 +321,6 @@ function createComputePool(options = {}) {
     })();
     return shutdownPromise;
   }
-
-  // Start adaptive scaling
-  startAdaptiveScaling();
 
   return {
     isEnabled,

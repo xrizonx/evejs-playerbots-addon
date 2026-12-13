@@ -482,7 +482,7 @@ async function flush() {
   const batch = state.queue.splice(0, MAX_BATCH);
   try {
     const now = Date.now();
-    const snapshot = now - state.lastSnapshotAt >= SNAPSHOT_MS ? buildSnapshot() : null;
+    const snapshot = now - state.lastSnapshotAt >= SNAPSHOT_MS ? await buildSnapshotAsync() : null;
     if (snapshot) state.lastSnapshotAt = now;
     const result = await post("/v1/events", { events: batch, snapshot });
     state.stats.sent += batch.length;
@@ -520,6 +520,173 @@ async function flush() {
     }
     if (state.queue.length) schedule();
   }
+}
+
+async function buildSnapshotAsync() {
+  const now = Date.now();
+  try {
+    const pool = require("./playerBotWorkerPool").getSharedPool();
+    if (!pool || !pool.isEnabled()) {
+      return buildSnapshot(); // Fallback to sync
+    }
+
+    // Gather raw data on main thread (fast)
+    const bots = require("./playerBotRuntime");
+    const space = require("./playerBotSpaceRuntime");
+    const operations = require("./playerBotOperationRuntime");
+    const characters = require("../character/characterState");
+    const readChar = characters.peekCharacterRecord || characters.readSharedCharacterRecord || characters.getCharacterRecord;
+
+    let watched = new Set();
+    try { watched = require("./playerBotQuietTravelRuntime").playerSystems(); } catch (_) { watched = new Set(); }
+
+    const roster = typeof bots.getPlanningRoster === "function" ? bots.getPlanningRoster() : bots.listBots();
+
+    // Build presence map
+    const presenceMap = {};
+    const operationMap = {};
+    const shipTypeMap = {};
+    for (const bot of roster) {
+      const presence = space.getBotPresenceInfo(bot);
+      if (presence) presenceMap[bot.characterID] = { solarSystemID: presence.solarSystemID, inSpace: presence.inSpace };
+      const operation = typeof operations.peekOperation === "function" ? operations.peekOperation(bot.characterID) : operations.getOperation(bot.characterID);
+      if (operation) operationMap[bot.characterID] = { kind: operation.kind, stage: operation.stage, status: operation.status };
+      const rec = readChar(positive(bot.characterID)) || {};
+      const shipTypeID = positive(rec.shipTypeID);
+      if (shipTypeID) shipTypeMap[bot.characterID] = shipTypeID;
+    }
+
+    // Player sessions
+    const playerSessions = [];
+    for (const session of require("../chat/sessionRegistry").getSessions()) {
+      if (!session || session._playerBotActor === true) continue;
+      const characterID = positive(session.characterID || session.charid);
+      if (!characterID) continue;
+      const systemID = positive(session.solarsystemid2 || session.solarsystemid);
+      const lastSpokeAt = Number(state.lastPlayerChatBySystem.get(systemID) || 0);
+      let name = String(session.characterName || "");
+      try { name = require("./playerBotPlayerNamesRuntime").nameFor(characterID, name); } catch (_) { }
+      playerSessions.push({ characterID, characterName: name, corporationID: positive(session.corporationID || session.corpid), systemID, inSpace: Boolean(session._space), lastSpokeAt });
+    }
+
+    // Corporation data (pre-compute the map)
+    const corps = new Map();
+    for (const bot of roster) {
+      const id = positive(bot.corporationID);
+      if (!id) continue;
+      const row = corps.get(id) || { corporationID: id, members: 0, specialties: {} };
+      row.members += 1;
+      row.specialties[bot.specialty] = (row.specialties[bot.specialty] || 0) + 1;
+      corps.set(id, row);
+    }
+    const corporationData = [];
+    for (const row of corps.values()) {
+      if (row.members < 3) continue;
+      let hostile = false;
+      try { hostile = require("./playerBotGrievanceRuntime").hasActiveHostiles(row.corporationID); } catch (_) { }
+      let name = "";
+      try { name = String((require("../corporation/corporationState").getCorporationRecord(row.corporationID) || {}).corporationName || ""); } catch (_) { }
+      let shipStyle = null;
+      try {
+        const styles = require("./playerBotCorpShipStylesRuntime");
+        if (styles.isBotCorporation(row.corporationID)) {
+          shipStyle = { styles: styles.stylesFor(row.corporationID, "security"), source: styles.sourceOf(row.corporationID, "combat"), canChoose: styles.brainMayChoose(row.corporationID), losses: styles.recentLosses(row.corporationID) };
+        }
+      } catch (_) { }
+      let coalition = null;
+      try { const found = require("./playerBotStoryRuntime").coalitionOf(row.corporationID); coalition = found ? found.name : null; } catch (_) { }
+      let alliance = null;
+      try {
+        const corps2 = require("../corporation/corporationState");
+        const allianceID = Number((corps2.getCorporationRecord(row.corporationID) || {}).allianceID) || 0;
+        const record = allianceID ? corps2.getAllianceRecord(allianceID) : null;
+        alliance = record ? String(record.allianceName || "") : null;
+      } catch (_) { }
+      corporationData.push({ ...row, hostile, ...(name ? { name } : {}), ...(shipStyle ? { shipStyle } : {}), ...(coalition ? { coalition } : {}), ...(alliance ? { alliance } : {}) });
+    }
+
+    // Gangs and capitals
+    const playerSystems = new Set(playerSessions.map((p) => p.systemID));
+    let gangs = [];
+    try { gangs = require("./playerBotGangRuntime").status().filter((g) => playerSystems.has(g.system)).slice(0, 20); } catch (_) { }
+    let capitals = [];
+    try { capitals = require("./playerBotCapitalRuntime").status().slice(0, 40); } catch (_) { }
+
+    // Corp voices, orders, industry
+    const corpIDs = [...new Set([...corporationData.map((r) => r.corporationID), ...gangs.map((g) => positive(g.corporationID))])];
+    let voices = {};
+    try { voices = require("./playerBotCorpVoiceRuntime").voicesFor(new Set(corpIDs)); } catch (_) { }
+    let orders = {};
+    try { orders = require("./playerBotCorpOrdersRuntime").ordersFor(corporationData.map((r) => r.corporationID)); } catch (_) { }
+    let industry = {};
+    try {
+      const chains = require("./playerBotIndustryChainRuntime");
+      for (const row of corporationData.slice(0, 200)) {
+        const view = chains.brainView(row.corporationID);
+        if (view) industry[row.corporationID] = view;
+      }
+    } catch (_) { }
+
+    // Life data - build the picked set, send to worker for self/feelings
+    const life = require("./playerBotLifeRuntime");
+    const picked = new Map();
+    for (const bot of roster) {
+      if (picked.size >= 12) break; // LIVES_PER_SNAPSHOT / 2
+      const presence = presenceMap[bot.characterID];
+      if (presence && playerSystems.has(positive(presence.solarSystemID))) picked.set(positive(bot.characterID), bot);
+    }
+    for (let step = 0; step < roster.length && picked.size < 24; step += 1) {
+      const bot = roster[step % roster.length];
+      if (bot && bot.status !== "paused" && !picked.has(positive(bot.characterID))) picked.set(positive(bot.characterID), null);
+    }
+    const lifeData = [];
+    for (const [characterID, bot] of picked) {
+      if (!bot) {
+        const rec = readChar(characterID) || {};
+        lifeData.push({ characterID, record: rec });
+      } else {
+        const rec = readChar(characterID) || {};
+        lifeData.push({ characterID, bot: { characterName: bot.characterName, corporationID: bot.corporationID, specialty: bot.specialty, status: bot.status }, record: rec });
+      }
+    }
+
+    // Local logs
+    const localLogs = {};
+    for (const systemID of playerSystems) {
+      const log = state.localLog.get(positive(systemID));
+      if (log && log.length) localLogs[systemID] = log.slice(-12);
+    }
+
+    // Story
+    let storyBrief = null;
+    try { storyBrief = require("./playerBotStoryRuntime").brief(10); } catch (_) { }
+
+    // Send to worker
+    const payload = {
+      bots: roster.map((b) => ({ characterID: b.characterID, characterName: b.characterName, corporationID: b.corporationID, specialty: b.specialty, status: b.status })),
+      presenceMap,
+      operationMap,
+      shipTypeMap,
+      watchedSystems: [...watched],
+      playerSessions,
+      corporationData,
+      gangStatus: gangs,
+      capitalStatus: capitals,
+      corpVoiceMap: voices,
+      corpOrdersMap: orders,
+      industryViews: industry,
+      lifeData,
+      localLogs,
+      storyBrief,
+      nowMs: now,
+    };
+
+    const result = await pool.run("buildBrainSnapshot", payload);
+    if (result) return result;
+  } catch (e) {
+    // Fall back to sync
+  }
+  return buildSnapshot();
 }
 
 function settle(eventID, text) {

@@ -17,98 +17,40 @@ const characterState = require("../character/characterState");
 const readSharedCharacterRecord = characterState.readSharedCharacterRecord || characterState.getCharacterRecord;
 const { getCharacterWallet } = require("../account/walletState");
 
-const TABLE = "playerBots";
-const DIRECTOR_PATH = "/_director";
-const DIRECTOR_BOT_ASSIGNMENT_PREFIX = "_playerBotDirectorBot_";
-const EMPTY_DIRECTOR_ASSIGNMENTS = Object.freeze({});
-const INDUSTRY_MIN_BALANCE = 60_000;
-const INDUSTRY_MAX_SPEND = 50_000_000;
-const INDUSTRY_SPEND_SHARE = 0.2;
-const INDUSTRY_MAX_RUNS = 5;
-// 0 lets the cycle's planner pick the most profitable product at the station.
-const AUTO_PRODUCT = 0;
-const MINING_TRIPS_PER_ASSIGNMENT = 2;
-// A failed start waits ten minutes (was an hour) before the pilot is tried again.
-// A failed start is retried soon; the director process doubles the wait for
-// a pilot that keeps failing.
-const FAILURE_COOLDOWN_MS = 90 * 1000;
-const LOSS_COOLDOWN_MS = 2 * 60 * 60 * 1000;
-const NO_OPPORTUNITY_COOLDOWN_MS = 30 * 60 * 1000;
-const MARKET_ORDER_CAPACITY_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
-// A sale that found no buyer and no reference price sells and lists nothing;
-// retrying at once only repeats it (one live save had 156,635 such sales).
-const EMPTY_SALE_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
-const UPGRADE_RETRY_COOLDOWN_MS = 60 * 60 * 1000;
-const UPGRADE_MARKET_QUEUE_RETRY_MS = 5 * 60 * 1000;
-// Bots of a player corporation kept working while a member is online (Settings > Population).
-// A player corporation online keeps at least this many pilots on productive
-// work (mining, hauling, selling) first, ahead of other corporations.
-function minProductivePerHumanCorp() { return 3; }
-const DEFAULT_MAX_CONCURRENT_WORK = 25_000;
-// A light director pass may run every few seconds for a large connected
-// roster. Resume and start work in bounded waves so filling the work queue
-// cannot turn one pass into hundreds of synchronous authority mutations.
-const MAX_CAPACITY_RESUMES_PER_PASS = 40;
-// Assignments started per director pass. Passes run every 15 s or so; at 20 a
-// pass a 5,000-pilot roster could not keep up with finished work, so the
-// default is 60 and EVEJS_PLAYER_BOTS_DIRECTOR_ASSIGNMENTS_PER_PASS tunes it.
-const MAX_DIRECTOR_ASSIGNMENT_ATTEMPTS_PER_PASS = (() => {
-  const value = Math.trunc(Number(process.env.EVEJS_PLAYER_BOTS_DIRECTOR_ASSIGNMENTS_PER_PASS));
-  return Number.isFinite(value) && value >= 1 ? Math.min(500, value) : 60;
-})();
-// A pass stops yielding after this much time parked, so a saturated event
-// loop cannot stretch one pass across minutes.
-// 0: a director pass keeps yielding however long it has been parked. A limit
-// made a busy server stop yielding after a few seconds, so the rest of the
-// pass (minutes with a large roster) ran as one block and EveJS stopped
-// answering clients, the dashboard and the add-on.
-const MAX_DIRECTOR_PASS_PARKED_MS = 0;
-// Refit a small capsule cohort per pass so recovery buys never create a market
-// burst. Deferred/existing recoveries do not consume this start budget.
-const MAX_CAPSULE_RECOVERIES_PER_PASS = 40;
-const ROSTER_INDEX_TTL_MS = 30_000;
-let rosterIndexCache = null;
-// A pilot with no work in any priority is looked at again after this long,
-// instead of on every pass (each look is a full assignment search).
-// A pilot that found no job tries again after this long (Settings > Population).
-function noWorkRecheckMs() { try { return 1000 * Number(require("./playerBotConfigurationRuntime").setting("noJobRetrySeconds", 90)); } catch (_) { return 90_000; } }
-// What the no-job fallback tried and found, and who was left with nothing,
-// for the perf log (read and cleared there each minute).
-let fallbackStats = {};
-function noteFallback(key, picked) {
-  const row = fallbackStats[key] || (fallbackStats[key] = { tried: 0, picked: 0 });
-  row.tried += 1;
-  if (picked) row.picked += 1;
-}
-function takeFallbackStats() { const out = fallbackStats; fallbackStats = {}; return out; }
-// How far a PI pilot looks for a colony site when none is within its normal range.
-// Settings > Jobs.
-function colonyWideSearchHops() { try { return Number(require("./playerBotConfigurationRuntime").setting("colonyWideSearchHops", 12)); } catch (_) { return 12; } }
-function colonyWideRetryMs() { try { return 60_000 * Number(require("./playerBotConfigurationRuntime").setting("colonyWideRetryMinutes", 15)); } catch (_) { return 15 * 60_000; } }
-const colonyWideMisses = new Map(); // characterID -> ms of the last empty wide search
-// Exploration as a made job for jobless pilots is held to this share of the
-// roster, counting every trip under way.
-function fallbackExploreShare() {
-  try { return Number(require("./playerBotConfigurationRuntime").setting("fallbackExplorePercent", 25)) / 100; } catch (_) { return 0.25; }
-}
-// Initial rosters and recovery can place many pilots in one station system.
-// Relocation itself is durable, paced navigation; cap it at the fleet size so
-// over-limit pilots do not have to wait through repeated small waves.
-const DEFAULT_MAX_CONCURRENT_CAPACITY_RELOCATIONS = 100;
-// Colony kits are initially available only from the Jita seed. Limit the
-// number of simultaneous setup trips; the other pilots keep doing normal work
-// and receive a colony slot as earlier setups finish.
-const DEFAULT_MAX_CONCURRENT_COLONY_SETUPS = 10;
-const {
-  PI_COLLECTION_COHORT_SIZE,
-  PI_SETUP_COHORT_SIZE,
-  isPiWorkCohort,
-  shouldCollectLaunch,
-  chooseHeadquartersAssignment,
-  canStartHeadquartersAssignment,
-  headquartersWorkTakesPriority,
-} = require("./playerBotPiWorkPolicy");
-const BOT_CAPACITY = require("./playerBotCapacityRuntime");
+const operationRuntime = require("./playerBotOperationRuntime");
+const industryCycleRuntime = require("./playerBotIndustryCycleRuntime");
+const workBudget = require("./playerBotWorkBudget");
+const playerBotRuntime = require("./playerBotRuntime");
+const quietTravelRuntime = require("./playerBotQuietTravelRuntime");
+const warMobilizationRuntime = require("./playerBotWarMobilizationRuntime");
+const structureConflictWarRuntime = require("./playerBotStructureConflictWarRuntime");
+const wildfireRuntime = require("./playerBotWildfireRuntime");
+const siteUpkeepRuntime = require("./playerBotSiteUpkeepRuntime");
+const ansiblexRuntime = require("./playerBotAnsiblexRuntime");
+const corpStimulusRuntime = require("./playerBotCorpStimulusRuntime");
+const sovHubRuntime = require("./playerBotSovHubRuntime");
+const grievanceRuntime = require("./playerBotGrievanceRuntime");
+const corpHangarRuntime = require("./playerBotCorpHangarRuntime");
+const allianceFormationRuntime = require("./playerBotAllianceFormationRuntime");
+const corporationState = require("../corporation/corporationState");
+const spaceRuntime = require("./playerBotSpaceRuntime");
+const economyRuntime = require("./playerBotEconomyRuntime");
+const autonomyRuntime = require("./playerBotAutonomyRuntime");
+const capacityRuntime = require("./playerBotCapacityRuntime");
+const configurationRuntime = require("./playerBotConfigurationRuntime");
+const hiringRuntime = require("./playerBotHiringRuntime");
+const worldSeedRuntime = require("./playerBotWorldSeedRuntime");
+const localDefenseAdapter = require("./playerBotLocalDefenseAdapter");
+const fleetCommandRuntime = require("./playerBotFleetCommandRuntime");
+const interruptRuntime = require("./playerBotInterruptRuntime");
+const planetRuntimeStore = require("../planet/planetRuntimeStore");
+const colonyRuntime = require("./playerBotColonyRuntime");
+const structureRuntime = require("./playerBotStructureRuntime");
+const overrideRuntime = require("./playerBotOverrideRuntime");
+const piWorkPolicy = require("./playerBotPiWorkPolicy");
+const tradeRunRuntime = require("./playerBotTradeRunRuntime");
+const territoryClaimsRuntime = require("./playerBotTerritoryClaimsRuntime");
+const BOT_CAPACITY = capacityRuntime;
 const repo = createTableRepository("service:playerbots", { strict: true });
 // Operation completions can arrive together from the durable scheduler. Keep
 // every follow-up assignment request instead of returning the currently
@@ -352,15 +294,15 @@ function isEnabled() {
 function isPausedForSeeding() {
   try {
     // The player override: no work is handed out while it is on.
-    try { if (require("./playerBotOverrideRuntime").isOn()) return true; } catch (_) { /* no override */ }
+    try { if (overrideRuntime.isOn()) return true; } catch (_) { /* no override */ }
     // New hires are being created (playerBotHiringRuntime): everyone stands down.
-    try { if (require("./playerBotHiringRuntime").isSeeding()) return true; } catch (_) { /* no hiring */ }
+    try { if (hiringRuntime.isSeeding()) return true; } catch (_) { /* no hiring */ }
     // The world seed moves pilots itself; the director waits until it is done.
-    try { if (require("./playerBotWorldSeedRuntime").isRunning()) return true; } catch (_) { /* no world seed */ }
-    const settings = require("./playerBotConfigurationRuntime").getSettings();
+    try { if (worldSeedRuntime.isRunning()) return true; } catch (_) { /* no world seed */ }
+    const settings = configurationRuntime.getSettings();
     if (settings.rosterSeedEnabled !== true || settings.directorWhileSeeding === true) return false;
     const target = Number(settings.rosterTarget) || 0;
-    return target > 0 && require("./playerBotRuntime").getBotCount() < target;
+    return target > 0 && playerBotRuntime.getBotCount() < target;
   } catch (_) {
     return false;
   }
@@ -408,7 +350,7 @@ function prewarmDirectorWorkerCaches() {
   try {
     const pool = typeof globalThis !== "undefined" ? globalThis[Symbol.for("evejs.playerbots.computePool.v1")] : null;
     if (!pool || typeof pool.isEnabled !== "function" || !pool.isEnabled()) return;
-    const tradeRun = require("./playerBotTradeRunRuntime");
+    const tradeRun = tradeRunRuntime;
     if (tradeRun && typeof tradeRun.prewarmHubPlans === "function") {
       tradeRun.prewarmHubPlans();
     }
@@ -418,21 +360,21 @@ function prewarmDirectorWorkerCaches() {
 }
 
 function isBusy(characterID) {
-  if (require("./playerBotLocalDefenseAdapter").hasLease(characterID)) return true;
+  if (localDefenseAdapter.hasLease(characterID)) return true;
   // A bot a fleet commander has put on fleet duty takes no director work,
   // including while it fetches a ship for the fleet.
   try {
-    if (require("./playerBotFleetCommandRuntime").isEnrolled(characterID)) return true;
+    if (fleetCommandRuntime.isEnrolled(characterID)) return true;
   } catch (_) { /* fleet duty unavailable: the director keeps the pilot */ }
-  const interruptions = require("./playerBotInterruptRuntime");
+  const interruptions = interruptRuntime;
   if (interruptions.isBusy(characterID) || interruptions.hasPending(characterID)) return true;
-  const operations = require("./playerBotOperationRuntime");
+  const operations = operationRuntime;
   const operation = typeof operations.peekOperation === "function" ? operations.peekOperation(characterID) : operations.getOperation(characterID);
   const retryableColonyReview = operation && operation.kind === "colony" &&
     operation.status === "review" && operation.stage === "planting" &&
     !operation.pending && Number(operation.automaticRecoveryCount || 0) < 1 &&
     String(operation.lastError || "").includes("CannotCreatePinWrongPlanetType") &&
-    !require("../planet/planetRuntimeStore").getColony(operation.planetID, characterID);
+    !planetRuntimeStore.getColony(operation.planetID, characterID);
   if (operations.hasActiveOperation(characterID) || operation?.pending || operation?.loadSheddingPaused === true ||
       (operation?.kind === "upgrade" && operation?.resumeCombat && !["stopped", "completed"].includes(operation.status)) ||
       (operation?.status === "review" && !retryableColonyReview)) return true;
@@ -2759,13 +2701,13 @@ async function runDirectorInternal(bots = [], options = {}) {
   // The limit is for missions flown live where players can see; out of sight
   // the site is simulated, so those missions do not count and are not limited.
   let watchedForMissions = new Set();
-  try { watchedForMissions = require("./playerBotQuietTravelRuntime").watchedSystems(); } catch (_) { watchedForMissions = new Set(); }
+  try { watchedForMissions = quietTravelRuntime.watchedSystems(); } catch (_) { watchedForMissions = new Set(); }
   const missionIsLive = (systemID) => watchedForMissions.has(Number(systemID) || 0);
   let activeAgentMissions = activeWorkEntries.reduce((count, entry) => count + Number(entry.work?.kind === "agent-mission" &&
     (missionIsLive(entry.work.missionSystemID) || missionIsLive(BOT_CAPACITY.getBotSystemID(entry.work)))), 0);
   if (!skipGlobalMaintenance) {
     try {
-      const mobilization = await require("./playerBotWarMobilizationRuntime")
+      const mobilization = await warMobilizationRuntime
         .processFirstWarMobilization({ humanControlledBotIDs });
       summary.firstWarGrants = (mobilization.grants || []).filter((entry) => entry.success).length;
       summary.warShipBudgetsFunded = Number(mobilization.fundedPilots) || 0;
@@ -2778,7 +2720,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     }
     await budget.checkpoint();
     try {
-      const conflictWar = await require("./playerBotStructureConflictWarRuntime")
+      const conflictWar = await structureConflictWarRuntime
         .declareStructureConflictWar(allRosterBots, { humanControlledBotIDs });
       if (conflictWar.declared) {
         summary.structureConflictWarsDeclared = 1;
@@ -2793,24 +2735,24 @@ async function runDirectorInternal(bots = [], options = {}) {
     }
     await budget.checkpoint();
     try {
-      require("./playerBotWildfireRuntime").noteHumanPresence(require("../chat/sessionRegistry").getSessions());
+      wildfireRuntime.noteHumanPresence(require("../chat/sessionRegistry").getSessions());
     } catch (error) {
       require("../../utils/logger").debug(`[PlayerBots] Presence note skipped: ${error.message}`);
     }
     try {
-      const history = await require("./playerBotOperationRuntime").pruneOperationHistory();
+      const history = await operationRuntime.pruneOperationHistory();
       if (history.removed) summary.operationHistoryPruned = history.removed;
     } catch (error) {
       require("../../utils/logger").warn(`[PlayerBots] Operation history upkeep will retry: ${error.message}`);
     }
-    const siteUpkeep = require("./playerBotSiteUpkeepRuntime").runSiteUpkeepPass();
+    const siteUpkeep = siteUpkeepRuntime.runSiteUpkeepPass();
     if (siteUpkeep.purged) summary.universeSitesPruned = siteUpkeep.purged;
     if (siteUpkeep.error) {
       require("../../utils/logger").warn(`[PlayerBots] Universe site upkeep will retry: ${siteUpkeep.error}.`);
     }
     await budget.checkpoint();
     try {
-      const rivalryWar = await require("./playerBotStructureConflictWarRuntime")
+      const rivalryWar = await structureConflictWarRuntime
         .declareRivalryWar(allRosterBots, { humanControlledBotIDs });
       if (rivalryWar.declared) {
         summary.rivalryWarsDeclared = 1;
@@ -2828,7 +2770,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     if (!legacyCorporationNamesChecked) {
       legacyCorporationNamesChecked = true;
       try {
-        const renamed = require("./playerBotRuntime").renameLegacyBotCorporations();
+        const renamed = playerBotRuntime.renameLegacyBotCorporations();
         if (renamed.length) summary.legacyCorporationsRenamed = renamed.length;
       } catch (error) {
         require("../../utils/logger").warn(`[PlayerBots] Legacy corporation rename skipped: ${String(error && error.message || error).slice(0, 180)}.`);
@@ -2837,7 +2779,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     // Territory Map claims: bot corporations claim null-sec around their
     // Upwell stations, and contested systems lead to a normal corporation war.
     try {
-      const territory = require("./playerBotTerritoryClaimsRuntime");
+      const territory = territoryClaimsRuntime;
       const claimPass = typeof territory.reconcileClaimsDurable === "function"
         ? await territory.reconcileClaimsDurable(allRosterBots)
         : territory.reconcileClaims(allRosterBots);
@@ -2856,12 +2798,12 @@ async function runDirectorInternal(bots = [], options = {}) {
           const allianceID = Number((corps.getCorporationRecord(corporationID) || {}).allianceID) || 0;
           if (allianceID) alliances.add(allianceID);
         }
-        await require("./playerBotAnsiblexRuntime").tick([...alliances]);
+        await ansiblexRuntime.tick([...alliances]);
       } catch (_) { /* next pass */ }
       // The optional corporation stimulus (off unless an amount is set).
-      try { await require("./playerBotCorpStimulusRuntime").tick(); } catch (_) { /* paid next pass */ }
+      try { await corpStimulusRuntime.tick(); } catch (_) { /* paid next pass */ }
       // Bought and built Sovereignty Hubs go to a corporation freighter.
-      try { require("./playerBotSovHubRuntime").dispatch(); } catch (error) {
+      try { sovHubRuntime.dispatch(); } catch (error) {
         require("../../utils/logger").warn(`[PlayerBots] Sovereignty Hub dispatch skipped: ${String(error && error.message || error).slice(0, 160)}.`);
       }
       const territoryWar = await territory.declareTerritoryWars(allRosterBots, { humanControlledBotIDs });
@@ -2879,7 +2821,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     await budget.checkpoint();
     // Corporations attacked again and again declare war on the aggressor.
     try {
-      const grievanceWar = await require("./playerBotGrievanceRuntime")
+      const grievanceWar = await grievanceRuntime
         .declareGrievanceWars(allRosterBots, { humanControlledBotIDs });
       if (grievanceWar.declared) summary.grievanceWarsDeclared = 1;
     } catch (error) {
@@ -2890,7 +2832,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     await budget.checkpoint();
     // Every bot may use its corporation's hangars 1-5 (bot and player corps).
     try {
-      const hangarRuntime = require("./playerBotCorpHangarRuntime");
+      const hangarRuntime = corpHangarRuntime;
       if (typeof hangarRuntime.grantRolesToRosterAsync === "function") {
         await hangarRuntime.grantRolesToRosterAsync(allRosterBots, () => budget.checkpoint());
       } else {
@@ -2903,7 +2845,7 @@ async function runDirectorInternal(bots = [], options = {}) {
     // Corporations band together into alliances (dashboard plans, shared
     // enemies, or by empire at population, per the alliance mode setting).
     try {
-      await require("./playerBotAllianceFormationRuntime").maintain(allRosterBots);
+      await allianceFormationRuntime.maintain(allRosterBots);
     } catch (error) {
       require("../../utils/logger").warn(
         `[PlayerBots] Alliance formation was skipped: ${String(error && error.message || error).slice(0, 180)}.`,
