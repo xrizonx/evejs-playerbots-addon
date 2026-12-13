@@ -52,6 +52,90 @@ const { isPiWorkCohort, PI_COLLECTION_COHORT_SIZE, PI_SETUP_COHORT_SIZE, shouldC
 const tradeRunRuntime = require("./playerBotTradeRunRuntime");
 const territoryClaimsRuntime = require("./playerBotTerritoryClaimsRuntime");
 const BOT_CAPACITY = capacityRuntime;
+
+const TABLE = "playerBots";
+const DIRECTOR_PATH = "/_director";
+const DIRECTOR_BOT_ASSIGNMENT_PREFIX = "_playerBotDirectorBot_";
+const EMPTY_DIRECTOR_ASSIGNMENTS = Object.freeze({});
+const INDUSTRY_MIN_BALANCE = 60_000;
+const INDUSTRY_MAX_SPEND = 50_000_000;
+const INDUSTRY_SPEND_SHARE = 0.2;
+const INDUSTRY_MAX_RUNS = 5;
+// 0 lets the cycle's planner pick the most profitable product at the station.
+const AUTO_PRODUCT = 0;
+const MINING_TRIPS_PER_ASSIGNMENT = 2;
+// A failed start waits ten minutes (was an hour) before the pilot is tried again.
+// A failed start is retried soon; the director process doubles the wait for
+// a pilot that keeps failing.
+const FAILURE_COOLDOWN_MS = 90 * 1000;
+const LOSS_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+const NO_OPPORTUNITY_COOLDOWN_MS = 30 * 60 * 1000;
+const MARKET_ORDER_CAPACITY_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+// A sale that found no buyer and no reference price sells and lists nothing;
+// retrying at once only repeats it (one live save had 156,635 such sales).
+const EMPTY_SALE_RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+const UPGRADE_RETRY_COOLDOWN_MS = 60 * 60 * 1000;
+const UPGRADE_MARKET_QUEUE_RETRY_MS = 5 * 60 * 1000;
+// Bots of a player corporation kept working while a member is online (Settings > Population).
+// A player corporation online keeps at least this many pilots on productive
+// work (mining, hauling, selling) first, ahead of other corporations.
+function minProductivePerHumanCorp() { return 3; }
+const DEFAULT_MAX_CONCURRENT_WORK = 25_000;
+// A light director pass may run every few seconds for a large connected
+// roster. Resume and start work in bounded waves so filling the work queue
+// cannot turn one pass into hundreds of synchronous authority mutations.
+const MAX_CAPACITY_RESUMES_PER_PASS = 40;
+// Assignments started per director pass. Passes run every 15 s or so; at 20 a
+// pass a 5,000-pilot roster could not keep up with finished work, so the
+// default is 60 and EVEJS_PLAYER_BOTS_DIRECTOR_ASSIGNMENTS_PER_PASS tunes it.
+const MAX_DIRECTOR_ASSIGNMENT_ATTEMPTS_PER_PASS = (() => {
+  const value = Math.trunc(Number(process.env.EVEJS_PLAYER_BOTS_DIRECTOR_ASSIGNMENTS_PER_PASS));
+  return Number.isFinite(value) && value >= 1 ? Math.min(500, value) : 60;
+})();
+// A pass stops yielding after this much time parked, so a saturated event
+// loop cannot stretch one pass across minutes.
+// 0: a director pass keeps yielding however long it has been parked. A limit
+// made a busy server stop yielding after a few seconds, so the rest of the
+// pass (minutes with a large roster) ran as one block and EveJS stopped
+// answering clients, the dashboard and the add-on.
+const MAX_DIRECTOR_PASS_PARKED_MS = 0;
+// Refit a small capsule cohort per pass so recovery buys never create a market
+// burst. Deferred/existing recoveries do not consume this start budget.
+const MAX_CAPSULE_RECOVERIES_PER_PASS = 40;
+const ROSTER_INDEX_TTL_MS = 30_000;
+let rosterIndexCache = null;
+// A pilot with no work in any priority is looked at again after this long,
+// instead of on every pass (each look is a full assignment search).
+// A pilot that found no job tries again after this long (Settings > Population).
+function noWorkRecheckMs() { try { return 1000 * Number(configurationRuntime.setting("noJobRetrySeconds", 90)); } catch (_) { return 90_000; } }
+// What the no-job fallback tried and found, and who was left with nothing,
+// for the perf log (read and cleared there each minute).
+let fallbackStats = {};
+function noteFallback(key, picked) {
+  const row = fallbackStats[key] || (fallbackStats[key] = { tried: 0, picked: 0 });
+  row.tried += 1;
+  if (picked) row.picked += 1;
+}
+function takeFallbackStats() { const out = fallbackStats; fallbackStats = {}; return out; }
+// How far a PI pilot looks for a colony site when none is within its normal range.
+// Settings > Jobs.
+function colonyWideSearchHops() { try { return Number(configurationRuntime.setting("colonyWideSearchHops", 12)); } catch (_) { return 12; } }
+function colonyWideRetryMs() { try { return 60_000 * Number(configurationRuntime.setting("colonyWideRetryMinutes", 15)); } catch (_) { return 15 * 60_000; } }
+const colonyWideMisses = new Map(); // characterID -> ms of the last empty wide search
+// Exploration as a made job for jobless pilots is held to this share of the
+// roster, counting every trip under way.
+function fallbackExploreShare() {
+  try { return Number(configurationRuntime.setting("fallbackExplorePercent", 25)) / 100; } catch (_) { return 0.25; }
+}
+// Initial rosters and recovery can place many pilots in one station system.
+// Relocation itself is durable, paced navigation; cap it at the fleet size so
+// over-limit pilots do not have to wait through repeated small waves.
+const DEFAULT_MAX_CONCURRENT_CAPACITY_RELOCATIONS = 100;
+// Colony kits are initially available only from the Jita seed. Limit the
+// number of simultaneous setup trips; the other pilots keep doing normal work
+// and receive a colony slot as earlier setups finish.
+const DEFAULT_MAX_CONCURRENT_COLONY_SETUPS = 10;
+
 const repo = createTableRepository("service:playerbots", { strict: true });
 // Operation completions can arrive together from the durable scheduler. Keep
 // every follow-up assignment request instead of returning the currently
@@ -64,9 +148,6 @@ const dirtyDirectorBotRows = new Set();
 let directorLegacyAssignmentsCache = null;
 let queuedColonySetupCountCache = null;
 let legacyCorporationNamesChecked = false;
-
-let fallbackStats = {};
-function takeFallbackStats() { const out = fallbackStats; fallbackStats = {}; return out; }
 
 function readState() {
   repo.ensureTable(TABLE);
