@@ -64,6 +64,9 @@ let directorLegacyAssignmentsCache = null;
 let queuedColonySetupCountCache = null;
 let legacyCorporationNamesChecked = false;
 
+let fallbackStats = {};
+function takeFallbackStats() { const out = fallbackStats; fallbackStats = {}; return out; }
+
 function readState() {
   repo.ensureTable(TABLE);
   const result = repo.read(TABLE, DIRECTOR_PATH);
