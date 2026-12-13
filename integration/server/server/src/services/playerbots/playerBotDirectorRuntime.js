@@ -48,6 +48,7 @@ const colonyRuntime = require("./playerBotColonyRuntime");
 const structureRuntime = require("./playerBotStructureRuntime");
 const overrideRuntime = require("./playerBotOverrideRuntime");
 const piWorkPolicy = require("./playerBotPiWorkPolicy");
+const { isPiWorkCohort, PI_COLLECTION_COHORT_SIZE, PI_SETUP_COHORT_SIZE, shouldCollectLaunch, chooseHeadquartersAssignment, canStartHeadquartersAssignment, headquartersWorkTakesPriority } = piWorkPolicy;
 const tradeRunRuntime = require("./playerBotTradeRunRuntime");
 const territoryClaimsRuntime = require("./playerBotTerritoryClaimsRuntime");
 const BOT_CAPACITY = capacityRuntime;
